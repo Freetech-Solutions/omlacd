@@ -413,9 +413,12 @@ class ProgressiveCampaignHandler(BaseHandler):
                     if sip_agentic:
                         call_data["sip_agentic_leg_call_id"] = sip_agentic
                     if call_type == CallType.DIALER_ID and context.id_camp and self.route_validator:
-                        trunk_callerid = self.route_validator.get_trunk_callerid(
+                        from services.route_validator import resolve_numero_origen
+                        trunk_callerid = resolve_numero_origen(
+                            self.route_validator,
                             context.id_camp,
                             override_route_id=getattr(context, "effective_route_id", None),
+                            context=context,
                         )
                         if trunk_callerid is not None:
                             call_data["numero_origen"] = trunk_callerid
@@ -568,9 +571,12 @@ class ProgressiveCampaignHandler(BaseHandler):
                     if sip_agentic:
                         call_data["sip_agentic_leg_call_id"] = sip_agentic
                     if call_type == CallType.DIALER_ID and context.id_camp and self.route_validator:
-                        trunk_callerid = self.route_validator.get_trunk_callerid(
+                        from services.route_validator import resolve_numero_origen
+                        trunk_callerid = resolve_numero_origen(
+                            self.route_validator,
                             context.id_camp,
                             override_route_id=getattr(context, "effective_route_id", None),
+                            context=context,
                         )
                         if trunk_callerid is not None:
                             call_data["numero_origen"] = trunk_callerid
@@ -940,6 +946,8 @@ class ProgressiveCampaignHandler(BaseHandler):
                 bridge_created_ts=datetime.now().isoformat(),
                 queue_timeout_seconds=queue_timeout_seconds,
                 pstn_answered_ts=pstn_answered_ts,
+                pstn_callerid=progressive_data.get("pstn_callerid") or None,
+                effective_route_id=progressive_data.get("effective_route_id") or None,
             )
             existing_after = self.state_store.get(call_id)
             if existing_after:
@@ -996,6 +1004,13 @@ class ProgressiveCampaignHandler(BaseHandler):
                 if self.legacy_forwarder
                 else None
             )
+            if isinstance(pending_meta, dict):
+                if pending_meta.get("pstn_callerid"):
+                    progressive_data["pstn_callerid"] = pending_meta.get("pstn_callerid")
+                if pending_meta.get("effective_route_id"):
+                    progressive_data["effective_route_id"] = pending_meta.get(
+                        "effective_route_id"
+                    )
             amd_from_pending = bool(
                 isinstance(pending_meta, dict)
                 and pending_meta.get("amd") in (True, "True", "true", 1, "1")
@@ -1023,6 +1038,12 @@ class ProgressiveCampaignHandler(BaseHandler):
                     # H7: marca el inicio del análisis AMD (dialplan [amd]).
                     "amd_start_ts": datetime.now().astimezone().isoformat(),
                 }
+                if progressive_data.get("pstn_callerid"):
+                    pending_data["pstn_callerid"] = progressive_data.get("pstn_callerid")
+                if progressive_data.get("effective_route_id"):
+                    pending_data["effective_route_id"] = progressive_data.get(
+                        "effective_route_id"
+                    )
                 redirect_ok = False
                 try:
                     self.redis_client.set(
@@ -1526,9 +1547,12 @@ class ProgressiveCampaignHandler(BaseHandler):
                         "ts_answer_iso": None,
                     }
                     if id_camp and self.route_validator:
-                        trunk_callerid = self.route_validator.get_trunk_callerid(
+                        from services.route_validator import resolve_numero_origen
+                        trunk_callerid = resolve_numero_origen(
+                            self.route_validator,
                             id_camp,
                             override_route_id=pending_data.get("effective_route_id"),
+                            meta=pending_data,
                         )
                         if trunk_callerid is not None:
                             call_data["numero_origen"] = trunk_callerid
@@ -1623,6 +1647,10 @@ class ProgressiveCampaignHandler(BaseHandler):
             "call_type": CallType.DIALER_ID,
             "callid": call_id,
         }
+        if pending_data.get("pstn_callerid"):
+            progressive_data["pstn_callerid"] = pending_data.get("pstn_callerid")
+        if pending_data.get("effective_route_id"):
+            progressive_data["effective_route_id"] = pending_data.get("effective_route_id")
         campaign_cfg = {
             "moh_sound": pending_data.get("moh_sound"),
             "max_wait_time": pending_data.get("max_wait_time", 3600),

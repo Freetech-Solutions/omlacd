@@ -642,6 +642,13 @@ class ManualCallHandler(BaseHandler):
                 fresh_context.pstn_channel = pstn_channel_id
                 # Actualizar también el objeto local por si se usa después (aunque es mejor no confiar en él)
                 context.pstn_channel = pstn_channel_id
+                pending_store = getattr(self.call_service, "pending_dial_store", None)
+                if pending_store:
+                    pending_meta = pending_store.get(str(pstn_channel_id)) or {}
+                    chosen_cid = pending_meta.get("pstn_callerid")
+                    if chosen_cid:
+                        fresh_context.pstn_callerid = str(chosen_cid)
+                        context.pstn_callerid = str(chosen_cid)
                 self.state_store.register_unsafe(call_id, fresh_context)
                 logging.info(f"✅ Contexto actualizado de forma segura con PSTN channel {pstn_channel_id}")
 
@@ -1295,9 +1302,12 @@ class ManualCallHandler(BaseHandler):
             'ts_answer_iso': context.pstn_answered_ts or context.agent_answered_ts,
         }
         if call_type == 1 and context.id_camp and self.route_validator:
-            trunk_callerid = self.route_validator.get_trunk_callerid(
+            from services.route_validator import resolve_numero_origen
+            trunk_callerid = resolve_numero_origen(
+                self.route_validator,
                 context.id_camp,
                 override_route_id=getattr(context, "effective_route_id", None),
+                context=context,
             )
             if trunk_callerid is not None:
                 call_data['numero_origen'] = trunk_callerid

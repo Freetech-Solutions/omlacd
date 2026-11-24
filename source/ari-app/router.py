@@ -1129,12 +1129,15 @@ class AcDRouter:
                     "ts_answer_iso": None,
                 }
                 if self.route_validator:
-                    trunk_callerid = self.route_validator.get_trunk_callerid(
+                    from services.route_validator import resolve_numero_origen
+                    trunk_callerid = resolve_numero_origen(
+                        self.route_validator,
                         id_camp,
                         override_route_id=(
                             pending_amd.get("effective_route_id")
                             or meta.get("effective_route_id")
                         ),
+                        meta=pending_amd or meta,
                     )
                     if trunk_callerid is not None:
                         call_data["numero_origen"] = trunk_callerid
@@ -1424,9 +1427,12 @@ class AcDRouter:
                         "ts_answer_iso": None,
                     }
                     if id_camp and self.route_validator:
-                        trunk_callerid = self.route_validator.get_trunk_callerid(
+                        from services.route_validator import resolve_numero_origen
+                        trunk_callerid = resolve_numero_origen(
+                            self.route_validator,
                             id_camp,
                             override_route_id=meta.get("effective_route_id") if meta else None,
+                            meta=meta,
                         )
                         if trunk_callerid is not None:
                             call_data["numero_origen"] = trunk_callerid
@@ -1555,9 +1561,12 @@ class AcDRouter:
                                 "ts_answer_iso": answer_ts_iso,
                             }
                             if id_camp and self.route_validator:
-                                trunk_callerid = self.route_validator.get_trunk_callerid(
+                                from services.route_validator import resolve_numero_origen
+                                trunk_callerid = resolve_numero_origen(
+                                    self.route_validator,
                                     id_camp,
                                     override_route_id=meta.get("effective_route_id") if meta else None,
+                                    meta=meta,
                                 )
                                 if trunk_callerid is not None:
                                     call_data["numero_origen"] = trunk_callerid

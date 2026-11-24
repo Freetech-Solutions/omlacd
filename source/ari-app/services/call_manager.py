@@ -461,18 +461,19 @@ class CallActionService:
         # Construir endpoint PSTN
         endpoint = f'{ProtocolPrefix.PJSIP.value}{number}@{pstn_gateway}'
         
-        # CallerId para PSTN: OUTCID de la campaña (fallback CALLERID de la troncal).
+        # CallerId para PSTN: pool ANI (round-robin) > OUTCID campaña > CALLERID troncal.
         # Sin CID configurado no se usa el número del cliente: se origina con
         # presentación restringida (CALLERID(pres)=prohib). La pierna voicebot SIP
         # externo sigue usando phone_number en dial_voicebot_with_headers.
         id_camp = metadata.get('id_camp', '')
+        caller_id = None
         if self.route_validator and id_camp:
-            caller_id = self.route_validator.get_trunk_callerid(
-                id_camp,
-                override_route_id=metadata.get("effective_route_id"),
-            )
-        else:
-            caller_id = None
+            caller_id = self.route_validator.next_pool_ani(id_camp)
+            if not caller_id:
+                caller_id = self.route_validator.get_trunk_callerid(
+                    id_camp,
+                    override_route_id=metadata.get("effective_route_id"),
+                )
         restrict_presentation = False
         if caller_id is None or caller_id == '':
             caller_id = None
@@ -535,6 +536,10 @@ class CallActionService:
             "local_cancel": False,
             "amd": amd_enabled,
         }
+        if caller_id:
+            stored_meta["pstn_callerid"] = str(caller_id)
+        if metadata.get("effective_route_id"):
+            stored_meta["effective_route_id"] = metadata.get("effective_route_id")
         # M0: preserve dialer attempt_id for process-event echo.
         attempt_id = metadata.get("attempt_id")
         if attempt_id not in (None, ""):

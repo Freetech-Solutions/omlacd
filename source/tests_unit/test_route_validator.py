@@ -487,3 +487,64 @@ class TestResolvePstnOriginateTimeout(unittest.TestCase):
 
     def test_invalid_explicit_falls_back_to_ringtime(self):
         self.assertEqual(self.resolve("abc", "1", self.validator), 15)
+
+
+class TestNextPoolAni(unittest.TestCase):
+    """Tests del round-robin de pool de ANIs."""
+
+    def setUp(self):
+        if isinstance(sys.modules.get("redis"), MagicMock):
+            del sys.modules["redis"]
+        import services.route_validator as rv
+
+        importlib.reload(rv)
+        self.RouteValidator = rv.RouteValidator
+        self.resolve_numero_origen = rv.resolve_numero_origen
+        self.redis = MagicMock()
+        self.validator = self.RouteValidator(redis_client=self.redis)
+        self.RouteValidator._CALLERID_CACHE.clear()
+        self.RouteValidator._CALLERID_CACHE_BY_ROUTE.clear()
+
+    def test_returns_none_when_anipool_not_set(self):
+        self.redis.hget.return_value = None
+        self.assertIsNone(self.validator.next_pool_ani("42"))
+        self.redis.rpoplpush.assert_not_called()
+
+    def test_round_robin_returns_distinct_values(self):
+        self.redis.hget.return_value = "1"
+        self.redis.rpoplpush.side_effect = ["541111111111", "541122222222"]
+        first = self.validator.next_pool_ani("42")
+        second = self.validator.next_pool_ani("42")
+        self.assertEqual(first, "541111111111")
+        self.assertEqual(second, "541122222222")
+        self.assertEqual(self.redis.rpoplpush.call_count, 2)
+
+    def test_empty_list_returns_none(self):
+        self.redis.hget.return_value = "1"
+        self.redis.rpoplpush.return_value = None
+        self.assertIsNone(self.validator.next_pool_ani("42"))
+
+    def test_get_trunk_callerid_does_not_rotate_pool(self):
+        """get_trunk_callerid no llama rpoplpush aunque ANIPOOL=1."""
+        self.redis.hget.side_effect = lambda k, f: {
+            ("OML:CAMP:42", "OUTCID"): "541168428824",
+            ("OML:CAMP:42", "ANIPOOL"): "1",
+        }.get((k, f))
+        result = self.validator.get_trunk_callerid("42")
+        self.assertEqual(result, "541168428824")
+        self.redis.rpoplpush.assert_not_called()
+
+    def test_resolve_numero_origen_prefers_context_pstn_callerid(self):
+        context = MagicMock()
+        context.pstn_callerid = "541199999999"
+        self.validator.get_trunk_callerid = MagicMock(return_value="541100000000")
+        result = self.resolve_numero_origen(
+            self.validator, "42", context=context
+        )
+        self.assertEqual(result, "541199999999")
+        self.validator.get_trunk_callerid.assert_not_called()
+
+    def test_resolve_numero_origen_falls_back_to_static(self):
+        self.validator.get_trunk_callerid = MagicMock(return_value="541100000000")
+        result = self.resolve_numero_origen(self.validator, "42")
+        self.assertEqual(result, "541100000000")

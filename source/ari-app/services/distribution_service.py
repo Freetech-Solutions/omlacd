@@ -3670,9 +3670,12 @@ class DistributionService:
                 if sip_agentic:
                     call_data["sip_agentic_leg_call_id"] = sip_agentic
                 if call_type == 2 and id_camp_val and self.route_validator:
-                    trunk_callerid = self.route_validator.get_trunk_callerid(
+                    from services.route_validator import resolve_numero_origen
+                    trunk_callerid = resolve_numero_origen(
+                        self.route_validator,
                         id_camp_val,
                         override_route_id=getattr(context_for_report, "effective_route_id", None),
+                        context=context_for_report,
                     )
                     if trunk_callerid is not None:
                         call_data["numero_origen"] = trunk_callerid
