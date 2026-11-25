@@ -234,6 +234,11 @@ class RedisKeys:
         return f"OML:CAMP:{campaign_id}"
 
     @staticmethod
+    def campaign_ani_pool(campaign_id: str) -> str:
+        """Lista Redis de ANIs rotativos de la campaña."""
+        return f"OML:CAMP:{campaign_id}:ANIS"
+
+    @staticmethod
     def campaign_agents(campaign_id: str) -> str:
         """Agentes miembros de una campaña (set)."""
         return f"OML:CAMPAIGN-AGENTS:{campaign_id}"

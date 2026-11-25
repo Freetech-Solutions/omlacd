@@ -20,6 +20,34 @@ from constants import RedisKeys
 logger = logging.getLogger(__name__)
 
 
+def resolve_numero_origen(
+    route_validator: Optional["RouteValidator"],
+    id_camp,
+    override_route_id: Optional[str] = None,
+    preferred: Optional[str] = None,
+    context=None,
+    meta: Optional[dict] = None,
+) -> Optional[str]:
+    """
+    Resuelve numero_origen para reportes sin re-rotar el pool de ANIs.
+
+    Preferencia: preferred explícito > context.pstn_callerid > meta['pstn_callerid']
+    > OUTCID/troncal estático vía get_trunk_callerid.
+    """
+    if preferred is None and context is not None:
+        preferred = getattr(context, "pstn_callerid", None)
+    if preferred is None and isinstance(meta, dict):
+        preferred = meta.get("pstn_callerid")
+    if preferred is not None and str(preferred).strip() != "":
+        return str(preferred).strip()
+    if route_validator and id_camp not in (None, "", 0, "0"):
+        return route_validator.get_trunk_callerid(
+            id_camp,
+            override_route_id=override_route_id,
+        )
+    return None
+
+
 def resolve_pstn_originate_timeout(
     attempt_timeout,
     route_id: Optional[str],
@@ -487,19 +515,60 @@ class RouteValidator:
     _CALLERID_CACHE_BY_ROUTE = {}
     CALLERID_CACHE_TTL = ROUTE_CACHE_TTL
 
+    def next_pool_ani(self, id_campaign) -> Optional[str]:
+        """
+        Obtiene el siguiente ANI del pool rotativo de la campaña (round-robin).
+
+        Solo actúa si OML:CAMP:{id} tiene ANIPOOL=1. Usa RPOPLPUSH atómico sobre
+        OML:CAMP:{id}:ANIS. No cachea el valor (cada llamada debe rotar).
+        """
+        try:
+            campaign_id_int = int(id_campaign)
+            if campaign_id_int == 0:
+                return None
+        except (TypeError, ValueError):
+            return None
+
+        try:
+            camp_key = RedisKeys.campaign_config(id_campaign)
+            anipool = self._normalize_redis_value(
+                self.redis_client.hget(camp_key, 'ANIPOOL')
+            )
+            if anipool != '1':
+                return None
+
+            list_key = RedisKeys.campaign_ani_pool(id_campaign)
+            ani = self._normalize_redis_value(
+                self.redis_client.rpoplpush(list_key, list_key)
+            )
+            return ani or None
+        except (redis.ConnectionError, redis.TimeoutError) as e:
+            logger.debug(
+                "next_pool_ani: Error Redis para campaign %s: %s",
+                id_campaign, e,
+            )
+            return None
+        except Exception as e:
+            logger.debug(
+                "next_pool_ani: Error inesperado para campaign %s: %s",
+                id_campaign, e,
+            )
+            return None
+
     def get_trunk_callerid(self, id_campaign, override_route_id: Optional[str] = None):
         """
-        Obtiene el CallerID saliente para una campaña desde Redis.
+        Obtiene el CallerID saliente estático para una campaña desde Redis.
 
-        Precedencia:
+        Precedencia (sin pool de ANIs; el pool se resuelve en dial_pstn vía
+        next_pool_ani):
           1. OUTCID del hash OML:CAMP:{id_campaign} (CID configurado por campaña).
              Fuente primaria. Se cachea solo por campaign_id.
           2. Fallback: campo CALLERID del hash OML:TRUNK:{trunk_id} resolviendo
              la cadena OUTR (override o OML:CAMP -> OUTR) -> TRUNK-1.
              Se cachea solo por route_id (CALLERID de troncal, no OUTCID).
 
-        Se usa como callerId del leg PSTN y como numero_origen en reportes a
-        acd-log-processor para llamadas tipo 1 (manual) y 2 (dialer).
+        Se usa como callerId del leg PSTN (fallback) y como numero_origen en
+        reportes cuando no hay pstn_callerid persistido.
 
         Args:
             id_campaign: ID de la campaña
