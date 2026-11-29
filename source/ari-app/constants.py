@@ -234,6 +234,11 @@ class RedisKeys:
         return f"OML:CAMP:{campaign_id}"
 
     @staticmethod
+    def press_one_config(campaign_id: str) -> str:
+        """Config Press-One de campaña (hash; field JSON)."""
+        return f"OML:PRESSONE:{campaign_id}"
+
+    @staticmethod
     def campaign_ani_pool(campaign_id: str) -> str:
         """Lista Redis de ANIs rotativos de la campaña."""
         return f"OML:CAMP:{campaign_id}:ANIS"

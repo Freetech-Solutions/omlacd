@@ -309,6 +309,29 @@ class PlaybackFinishedEvent(BaseARIEvent):
         strict = False
 
 
+class ChannelDtmfReceivedEvent(BaseARIEvent):
+    """
+    Modelo para eventos ChannelDtmfReceived de ARI (dígito DTMF en un canal).
+
+    Attributes:
+        type: "ChannelDtmfReceived".
+        channel: Canal que recibió el DTMF.
+        digit: Dígito (0-9, *, #, A-D).
+        duration_ms: Duración opcional del tono en ms.
+    """
+    type: str = Field(default="ChannelDtmfReceived", description="Tipo del evento")
+    channel: Channel = Field(..., description="Canal que recibió el DTMF")
+    digit: str = Field(..., description="Dígito DTMF recibido")
+    duration_ms: Optional[int] = Field(
+        default=None, description="Duración del DTMF en milisegundos"
+    )
+
+    class Config:
+        """Configuración del modelo Pydantic."""
+        extra = "allow"
+        strict = False
+
+
 class ReferredBy(BaseModel):
     """
     Bloque referred_by del evento ChannelTransfer de ARI.

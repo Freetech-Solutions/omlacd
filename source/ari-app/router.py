@@ -25,6 +25,7 @@ from models import (
     StasisEndEvent,
     RecordingFinishedEvent,
     PlaybackFinishedEvent,
+    ChannelDtmfReceivedEvent,
     ChannelTransferEvent,
 )
 from reporter import ACDReporter
@@ -338,6 +339,9 @@ class AcDRouter:
             elif event_type == 'PlaybackFinished':
                 if isinstance(event, PlaybackFinishedEvent):
                     self._handle_playback_finished(event)
+            elif event_type == 'ChannelDtmfReceived':
+                if isinstance(event, ChannelDtmfReceivedEvent):
+                    self._handle_channel_dtmf_received(event)
             elif event_type == 'ChannelHold':
                 if isinstance(event, ChannelHoldEvent):
                     self._handle_channel_hold(event)
@@ -432,9 +436,37 @@ class AcDRouter:
             return
         self.recording_handler.try_start(ctx.bridge_id, channel_id)
 
+    def _press_one_handler(self):
+        """Handler Press-One real (no MagicMock de tests); None si no aplica."""
+        from handlers.press_one import PressOneHandler
+
+        progressive = self.handlers.get(CallType.PROGRESSIVE.value)
+        if not progressive:
+            return None
+        po = getattr(progressive, "press_one_handler", None)
+        return po if isinstance(po, PressOneHandler) else None
+
+    def _handle_channel_dtmf_received(self, event: ChannelDtmfReceivedEvent) -> None:
+        """DTMF: si la llamada está en menú Press-One PoC, delega y no sigue."""
+        channel = event.channel
+        channel_id = getattr(channel, "id", None) if channel is not None else None
+        if not channel_id:
+            return
+        ctx = self.state_store.get_by_channel(channel_id)
+        if not ctx:
+            return
+        call_id = getattr(ctx, "call_id", None)
+        if not call_id:
+            return
+        po = self._press_one_handler()
+        if po is not None and po.is_active(call_id):
+            digit = getattr(event, "digit", None) or ""
+            po.on_dtmf(call_id, str(digit))
+
     def _handle_playback_finished(self, event: PlaybackFinishedEvent) -> None:
         """
         Completa WELCOMEPLAY (inbound/dialer/redistrib) o ringback MANUAL click2call.
+        Press-One PoC se evalúa antes del path WELCOMEPLAY dialer.
         """
         playback = event.playback or {}
         playback_id = playback.get("id")
@@ -448,6 +480,12 @@ class AcDRouter:
         ctx = self.state_store.get_by_channel(channel_id)
         if not ctx:
             return
+
+        call_id = getattr(ctx, "call_id", None)
+        po = self._press_one_handler()
+        if call_id and po is not None and po.is_active(call_id):
+            if po.on_playback_finished(call_id, playback_id):
+                return
 
         from services.queue_welcome import (
             RESUME_DIALER,
@@ -537,7 +575,10 @@ class AcDRouter:
             return
 
         # 3-way conf: pierna del tercer participante; añadir al bridge y registrar en other_channels
-        if args_dict.get('three_way_conf_leg') == 'true':
+        if (
+            args_dict.get('three_way_conf_leg') == 'true'
+            or args_dict.get('three_way_leg') == 'true'
+        ):
             bridge_id = args_dict.get('bridge_id')
             call_id = args_dict.get('customer_id')
             if bridge_id and call_id and self.ari_client:
@@ -1339,14 +1380,14 @@ class AcDRouter:
         if channel_id and self.distribution_service:
             try:
                 if self.distribution_service.try_finalize_failover_handoff(channel_id):
-                    logger.info(
+                    self.logger.info(
                         "ChannelDestroyed: handoff FAILOVER dialplan finalizado "
                         "(channel_id=%s); cleanup ACD omitido",
                         channel_id,
                     )
                     return
             except Exception as e:
-                logger.warning(
+                self.logger.warning(
                     "ChannelDestroyed: try_finalize_failover_handoff falló: %s",
                     e,
                     exc_info=True,

@@ -760,11 +760,11 @@ class DistributionService:
 
     def _claim_attempt_for_timeout(
         self, call_id: str
-    ) -> Optional[Tuple[str, Optional[int], Optional[int]]]:
+    ) -> Optional[Tuple[str, Optional[int], Optional[int], bool]]:
         """
         Toma ownership exclusivo del intento activo para cleanup de timeout.
         Bajo _dialing_lock: pop de attempts/agents/loop_gens.
-        Retorna (channel_id, agent_id, loop_gen) o None si no hay intento
+        Retorna (channel_id, agent_id, loop_gen, is_voicebot) o None si no hay intento
         (p.ej. handle_agent_answer ya ganó el slot).
         """
         with self._dialing_lock:
@@ -772,8 +772,12 @@ class DistributionService:
             if channel_id is None:
                 return None
             agent_id = self._active_attempt_agents.pop(call_id, None)
+            is_voicebot = False
+            if agent_id is None:
+                agent_id = self._voicebot_attempt_agent_id.pop(call_id, None)
+                is_voicebot = agent_id is not None
             loop_gen = self._active_attempt_loop_gens.pop(call_id, None)
-            return (str(channel_id), agent_id, loop_gen)
+            return (str(channel_id), agent_id, loop_gen, is_voicebot)
 
     def _restore_attempt_slot(
         self,
@@ -781,12 +785,16 @@ class DistributionService:
         channel_id: str,
         agent_id: Optional[int],
         loop_gen: Optional[int],
+        is_voicebot: bool = False,
     ) -> None:
         """Devuelve el slot de intento si el timeout aborta tras claim (answer ganó)."""
         with self._dialing_lock:
             self._active_attempts.setdefault(call_id, channel_id)
             if agent_id is not None:
-                self._active_attempt_agents.setdefault(call_id, agent_id)
+                if is_voicebot:
+                    self._voicebot_attempt_agent_id.setdefault(call_id, agent_id)
+                else:
+                    self._active_attempt_agents.setdefault(call_id, agent_id)
             if loop_gen is not None:
                 self._active_attempt_loop_gens.setdefault(call_id, loop_gen)
 
@@ -1660,6 +1668,8 @@ class DistributionService:
             with self._dialing_lock:
                 agent_ch = self._active_attempts.pop(call_id, None)
                 attempt_agent_id = self._active_attempt_agents.pop(call_id, None)
+                if attempt_agent_id is None:
+                    attempt_agent_id = self._voicebot_attempt_agent_id.pop(call_id, None)
                 self._active_attempt_loop_gens.pop(call_id, None)
             if attempt_agent_id is not None:
                 # Abort de offer en vuelo (timeout/stop): cooldown, no READY inmediato
@@ -1779,6 +1789,8 @@ class DistributionService:
             if current is not None and channel_id == current:
                 self._active_attempts.pop(call_id, None)
                 answered_agent_id = self._active_attempt_agents.pop(call_id, None)
+                if answered_agent_id is None:
+                    answered_agent_id = self._voicebot_attempt_agent_id.pop(call_id, None)
                 self._active_attempt_loop_gens.pop(call_id, None)
                 claimed_slot = True
 
@@ -3479,9 +3491,15 @@ class DistributionService:
         current_agent_channel: Optional[str] = None
         timeout_agent_id: Optional[int] = None
         timeout_loop_gen: Optional[int] = None
+        timeout_is_voicebot = False
 
         if claimed is not None:
-            current_agent_channel, timeout_agent_id, timeout_loop_gen = claimed
+            (
+                current_agent_channel,
+                timeout_agent_id,
+                timeout_loop_gen,
+                timeout_is_voicebot,
+            ) = claimed
             # Up entre peek y claim: restaurar y tratar como answer.
             if self._is_channel_up(current_agent_channel):
                 logger.warning(
@@ -3491,7 +3509,11 @@ class DistributionService:
                     call_id,
                 )
                 self._restore_attempt_slot(
-                    call_id, current_agent_channel, timeout_agent_id, timeout_loop_gen
+                    call_id,
+                    current_agent_channel,
+                    timeout_agent_id,
+                    timeout_loop_gen,
+                    timeout_is_voicebot,
                 )
                 self._recover_answer_if_channel_up(call_id, current_agent_channel)
                 self._discard_queue_timeout_callback(call_id)
@@ -3503,7 +3525,11 @@ class DistributionService:
                     call_id,
                 )
                 self._restore_attempt_slot(
-                    call_id, current_agent_channel, timeout_agent_id, timeout_loop_gen
+                    call_id,
+                    current_agent_channel,
+                    timeout_agent_id,
+                    timeout_loop_gen,
+                    timeout_is_voicebot,
                 )
                 _abort_timeout_keep_call("suppress-post-claim")
                 return
@@ -3549,7 +3575,11 @@ class DistributionService:
                 # Carrera tardía post-claim; restaurar slot (reserva aún no liberada).
                 if current_agent_channel is not None:
                     self._restore_attempt_slot(
-                        call_id, current_agent_channel, timeout_agent_id, timeout_loop_gen
+                        call_id,
+                        current_agent_channel,
+                        timeout_agent_id,
+                        timeout_loop_gen,
+                        timeout_is_voicebot,
                     )
                 self._discard_queue_timeout_callback(call_id)
                 return

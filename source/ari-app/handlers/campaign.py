@@ -30,6 +30,7 @@ from handlers.inbound import (
     _campaign_cfg_cache_lock,
 )
 from services.campaign_config import fetch_campaign_cfg_from_redis
+from services.press_one_config import pressone_poc_should_run
 from models import BaseARIEvent, StasisStartEvent, ChannelDestroyedEvent
 from queue_events import QueueEventManager
 from services.agent_status_service import AgentStatusService
@@ -42,6 +43,7 @@ from services.queue_welcome import (
     start_welcome_or_continue,
     stop_welcome_if_playing,
 )
+
 from state import TRANSFER_PHASE_NONE, CallContext, CallRegistry
 from state_helpers import (
     active_agent_channel,
@@ -56,6 +58,7 @@ from state_helpers import (
 )
 
 if TYPE_CHECKING:
+    from handlers.press_one import PressOneHandler
     from services.legacy_forwarder import LegacyEventForwarder
     from services.pstn_reported_store import PstnReportedStore
 from utils import compute_bot_agent_durations, is_shortcall_duration, parse_ari_args
@@ -83,6 +86,7 @@ class ProgressiveCampaignHandler(BaseHandler):
         legacy_forwarder: Optional["LegacyEventForwarder"] = None,
         pstn_reported_store: Optional["PstnReportedStore"] = None,
         recording_service: Optional[Any] = None,
+        press_one_handler: Optional["PressOneHandler"] = None,
     ):
         super().__init__(ari_client, state_store, reporter)
         self.call_service = call_service
@@ -94,10 +98,79 @@ class ProgressiveCampaignHandler(BaseHandler):
         self.legacy_forwarder = legacy_forwarder
         self.pstn_reported_store = pstn_reported_store
         self.recording_service = recording_service
+        self.press_one_handler = press_one_handler
+        if self.press_one_handler is not None:
+            self.press_one_handler.on_resume_agents = (
+                self._begin_dialer_queue_hold_and_distribute
+            )
+            self.press_one_handler.on_hangup_pstn = self._hangup_pstn_for_press_one
         self._pstn_hangup_initiated_by_app: Set[str] = set()
         self._pstn_hangup_lock = threading.Lock()
         self._welcome_deferred: Dict[str, Dict[str, Any]] = {}
         self._welcome_deferred_lock = threading.Lock()
+
+    def _hangup_pstn_for_press_one(self, call_id: str, channel_id: str) -> None:
+        """
+        Hangup PSTN iniciado por menú Press-One (ACCION_FINALIZAR / error de flujo).
+
+        No usa ``_mark_pstn_hangup_by_app``: esa marca fuerza EXIT_TIMEOUT (semántica
+        de timeout de cola) y clasifica mal un cierre tras DTMF.
+
+        Acusa Dial EXIT_ABANDON una sola vez al dialer, limpia pending y marca
+        ``credit_via_dial_amd`` para que ChannelDestroyed no haga un 2.º DECR de
+        OML:CALLS. ``finalize_progressive_pstn_end`` sigue reportando al logger
+        como EXIT_ABANDON (sin reacusar al dialer si el crédito ya se liberó).
+        """
+        if self.press_one_handler:
+            self.press_one_handler.cleanup(call_id)
+
+        dialer_credit_released = False
+        if channel_id and self.legacy_forwarder:
+            try:
+                context = self.state_store.get(call_id) if call_id else None
+                id_camp = getattr(context, "id_camp", None) if context else None
+                if id_camp is not None:
+                    id_customer = (
+                        (getattr(context, "id_customer", None) or "") if context else ""
+                    )
+                    phone = (
+                        (getattr(context, "phone_number", None) or "") if context else ""
+                    )
+                    self.legacy_forwarder.submit_dial_exit_abandon(
+                        id_camp,
+                        id_customer,
+                        phone,
+                        callid=call_id or "",
+                        channel_id=channel_id,
+                    )
+                    self.legacy_forwarder.cleanup_pending_dial(channel_id)
+                    dialer_credit_released = True
+                else:
+                    logger.warning(
+                        "_hangup_pstn_for_press_one: sin id_camp call_id=%s; "
+                        "no se acusa dialer antes del hangup",
+                        call_id,
+                    )
+            except Exception:
+                logger.exception(
+                    "_hangup_pstn_for_press_one: error acusando EXIT_ABANDON "
+                    "call_id=%s ch=%s",
+                    call_id,
+                    channel_id,
+                )
+
+        if channel_id and self.pstn_reported_store and dialer_credit_released:
+            # Evita inventar EXIT_ANSWERED/SHORTCALL y evita 2.º DECR vía ChannelDestroyed.
+            self.pstn_reported_store.add(channel_id, credit_via_dial_amd=True)
+
+        if not channel_id:
+            return
+        try:
+            self.ari_client.hangup_channel(channel_id)
+        except Exception:
+            logger.exception(
+                "PressOne hangup PSTN falló call_id=%s ch=%s", call_id, channel_id
+            )
 
     def _mark_pstn_hangup_by_app(self, channel_id: str) -> None:
         with self._pstn_hangup_lock:
@@ -154,7 +227,6 @@ class ProgressiveCampaignHandler(BaseHandler):
                     callid=call_id or "",
                     channel_id=pstn_channel_id,
                 )
-                self.legacy_forwarder.cleanup_pending_dial(pstn_channel_id)
             else:
                 self.legacy_forwarder.submit_dial_exit_timeout(
                     id_camp,
@@ -446,6 +518,16 @@ class ProgressiveCampaignHandler(BaseHandler):
             # Acuse al dialer (process-event):
             # Si ya hubo atención previa (voicebot handoff o blind_to_campaign), no pisar
             # ANSWERED_AGENT con EXIT_ABANDON / EXIT_TIMEOUT; reportar EXIT_ANSWERED.
+            # Si Press-One (u otro path) ya liberó cupo (credit_via_dial_amd), no reacusar.
+            dialer_already_credited = False
+            if self.pstn_reported_store and channel_id:
+                try:
+                    dialer_already_credited = (
+                        self.pstn_reported_store.is_dial_amd_credit_released(channel_id)
+                        is True
+                    )
+                except Exception:
+                    dialer_already_credited = False
             if self.legacy_forwarder and context.id_camp is not None:
                 try:
                     dialer_callid = call_id or uniqueid or ""
@@ -461,20 +543,37 @@ class ProgressiveCampaignHandler(BaseHandler):
                             callid=dialer_callid,
                             channel_id=context.pstn_channel or channel_id,
                         )
+                    elif dialer_already_credited:
+                        logger.info(
+                            "Skip dialer EXIT_ABANDON/TIMEOUT: cupo ya liberado "
+                            "call_id=%s channel_id=%s",
+                            call_id,
+                            channel_id,
+                        )
                     else:
+                        pstn_ch = context.pstn_channel or channel_id
                         if treat_as_timeout:
                             self.legacy_forwarder.submit_dial_exit_timeout(
                                 context.id_camp,
                                 id_customer,
                                 phone,
                                 callid=dialer_callid,
-                                channel_id=context.pstn_channel or channel_id,
+                                channel_id=pstn_ch,
                             )
                         else:
                             self.legacy_forwarder.submit_dial_exit_abandon(
-                                context.id_camp, id_customer, phone, callid=dialer_callid
+                                context.id_camp,
+                                id_customer,
+                                phone,
+                                callid=dialer_callid,
+                                channel_id=pstn_ch,
                             )
                         self.legacy_forwarder.cleanup_pending_dial(channel_id)
+                        # Dial abandon/timeout ya DECR: no reenviar ChannelDestroyed.
+                        if self.pstn_reported_store and channel_id:
+                            self.pstn_reported_store.add(
+                                channel_id, credit_via_dial_amd=True
+                            )
                 except Exception:
                     logger.exception(
                         "Error acusando EXIT_ABANDON/EXIT_TIMEOUT al dialer call_id=%s",
@@ -606,16 +705,27 @@ class ProgressiveCampaignHandler(BaseHandler):
                     logger.exception(
                         "Error log_segment_end %s para %s", event_final, call_id
                     )
-            # Acuse al dialer; sin cleanup_pending_dial (ChannelDestroyed libera OML:CALLS).
+            # Acuse al dialer. EXIT_SHORTCALL ya libera OML:CALLS → cleanup + credit
+            # para que ChannelDestroyed no haga un 2.º DECR. EXIT_ANSWERED no DECR.
             if self.legacy_forwarder and context.id_camp is not None:
                 try:
                     dialer_callid = call_id or uniqueid or ""
                     id_customer = context.id_customer or ""
                     phone = context.phone_number or ""
+                    pstn_ch = context.pstn_channel or channel_id
                     if is_shortcall:
                         self.legacy_forwarder.submit_dial_exit_shortcall(
-                            context.id_camp, id_customer, phone, callid=dialer_callid
+                            context.id_camp,
+                            id_customer,
+                            phone,
+                            callid=dialer_callid,
+                            channel_id=pstn_ch,
                         )
+                        self.legacy_forwarder.cleanup_pending_dial(channel_id)
+                        if self.pstn_reported_store and channel_id:
+                            self.pstn_reported_store.add(
+                                channel_id, credit_via_dial_amd=True
+                            )
                     else:
                         self.legacy_forwarder.submit_dial_exit_answered(
                             context.id_camp,
@@ -623,7 +733,7 @@ class ProgressiveCampaignHandler(BaseHandler):
                             phone,
                             agent_duration,
                             callid=dialer_callid,
-                            channel_id=context.pstn_channel or channel_id,
+                            channel_id=pstn_ch,
                         )
                 except Exception:
                     logger.exception(
@@ -650,6 +760,17 @@ class ProgressiveCampaignHandler(BaseHandler):
         )
         with self._welcome_deferred_lock:
             self._welcome_deferred.pop(call_id, None)
+
+        # Cliente colgó durante menú Press-One: liberar sesión, timer DTMF y TTS efímero.
+        # Idempotente si el hangup ya vino por _hangup_pstn_for_press_one.
+        if self.press_one_handler is not None:
+            try:
+                self.press_one_handler.cleanup(call_id)
+            except Exception:
+                logger.exception(
+                    "finalize_progressive_pstn_end: Press-One cleanup falló call_id=%s",
+                    call_id,
+                )
 
         self._pstn_safety_net_cleanup(context, call_id)
 
@@ -1244,6 +1365,20 @@ class ProgressiveCampaignHandler(BaseHandler):
             "strategy": strategy,
             "ring_timeout": ring_timeout,
         }
+        # Press-One: gate Redis PRESSONE=1; no altera dialer normal.
+        press_one = getattr(self, "press_one_handler", None)
+        if press_one is not None and pressone_poc_should_run(
+            str(id_camp) if id_camp is not None else "",
+            self.redis_client,
+        ):
+            logger.info(
+                "Progressive: Press-One PoC call_id=%s campana=%s",
+                call_id,
+                id_camp,
+            )
+            press_one.start(call_id, deferred)
+            return
+
         welcome_sound = campaign_cfg.get("welcome_sound")
         if start_welcome_or_continue(
             self.ari_client,

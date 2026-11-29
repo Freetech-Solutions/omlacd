@@ -1290,7 +1290,14 @@ class LegacyEventForwarder:
         )
 
     def submit_dial_exit_abandon(
-        self, campaign_id: Any, contact_id: Any, number: str, callid: Optional[str] = None
+        self,
+        campaign_id: Any,
+        contact_id: Any,
+        number: str,
+        callid: Optional[str] = None,
+        *,
+        channel_id: Optional[str] = None,
+        attempt_id: Optional[str] = None,
     ) -> None:
         """
         Envía a process-event un Dial EXIT_ABANDON (PSTN contestó, cliente abandonó
@@ -1298,7 +1305,13 @@ class LegacyEventForwarder:
         y libera OML:CALLS.
         """
         self._submit_dial_status(
-            "EXIT_ABANDON", campaign_id, contact_id, number, callid=callid
+            "EXIT_ABANDON",
+            campaign_id,
+            contact_id,
+            number,
+            callid=callid,
+            channel_id=channel_id,
+            attempt_id=attempt_id,
         )
 
     def submit_dial_exit_timeout(
