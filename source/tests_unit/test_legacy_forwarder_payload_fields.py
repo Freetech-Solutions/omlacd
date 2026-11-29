@@ -244,9 +244,15 @@ def test_submit_dial_chanunavail_includes_business_fields():
 def test_submit_dial_exit_abandon_includes_business_fields():
     forwarder = LegacyEventForwarder()
     forwarder.client = MagicMock()
+    forwarder.pending_dial_store = MagicMock()
+    forwarder.pending_dial_store.get.return_value = {"attempt_id": "att-abandon"}
 
     forwarder.submit_dial_exit_abandon(
-        campaign_id=16, contact_id=21, number="123456766", callid="prog-1",
+        campaign_id=16,
+        contact_id=21,
+        number="123456766",
+        callid="prog-1",
+        channel_id="pstn-abandon",
     )
 
     assert forwarder.client.submit_job.call_count == 1
@@ -258,6 +264,7 @@ def test_submit_dial_exit_abandon_includes_business_fields():
     assert payload["contact_id"] == "21"
     assert payload["phone_number"] == "123456766"
     assert payload["callid"] == "prog-1"
+    assert payload["attempt_id"] == "att-abandon"
 
 
 def test_submit_dial_exit_timeout_includes_business_fields():

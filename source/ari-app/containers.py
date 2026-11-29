@@ -17,6 +17,8 @@ from s3_client import build_s3_client_from_config
 from handlers.manual import ManualCallHandler
 from handlers.inbound import InboundCallHandler
 from handlers.campaign import ProgressiveCampaignHandler
+from handlers.press_one import PressOneHandler
+from services.tts.factory import get_tts_synthesizer
 from transfer import TransferManager
 from router import AcDRouter
 from infrastructure.command_listener import CommandListener
@@ -285,6 +287,16 @@ class ACDContainer(containers.DeclarativeContainer):
         recording_service=recording_service,
     )
 
+    tts_synthesizer = providers.Singleton(get_tts_synthesizer)
+
+    press_one_handler = providers.Singleton(
+        PressOneHandler,
+        ari_client=ari_client,
+        state_store=state_store,
+        redis_client=redis_client_base,
+        tts_synthesizer=tts_synthesizer,
+    )
+
     progressive_handler = providers.Singleton(
         ProgressiveCampaignHandler,
         ari_client=ari_client,
@@ -299,6 +311,7 @@ class ACDContainer(containers.DeclarativeContainer):
         legacy_forwarder=legacy_forwarder,
         pstn_reported_store=pstn_reported_store,
         recording_service=recording_service,
+        press_one_handler=press_one_handler,
     )
 
     recording_handler = providers.Singleton(

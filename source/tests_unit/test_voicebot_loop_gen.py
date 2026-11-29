@@ -81,6 +81,66 @@ class TestPopVoicebotAttemptIfLoop(unittest.TestCase):
         self.assertNotIn(self.call_id, self.svc._active_attempt_loop_gens)
 
 
+class TestVoicebotAttemptOwnership(unittest.TestCase):
+    def setUp(self):
+        self.svc = _make_svc()
+        self.call_id = "call-vb-2"
+        self.svc.state_store.lock.return_value.__enter__ = MagicMock(return_value=None)
+        self.svc.state_store.lock.return_value.__exit__ = MagicMock(return_value=False)
+
+    def test_claim_and_restore_preserve_voicebot_agent_id(self):
+        self.svc._active_attempts[self.call_id] = "ch-vb"
+        self.svc._voicebot_attempt_agent_id[self.call_id] = 33
+        self.svc._active_attempt_loop_gens[self.call_id] = 4
+
+        claimed = self.svc._claim_attempt_for_timeout(self.call_id)
+
+        self.assertEqual(claimed, ("ch-vb", 33, 4, True))
+        self.assertNotIn(self.call_id, self.svc._active_attempts)
+        self.assertNotIn(self.call_id, self.svc._voicebot_attempt_agent_id)
+        self.assertNotIn(self.call_id, self.svc._active_attempt_loop_gens)
+
+        self.svc._restore_attempt_slot(self.call_id, "ch-vb", 33, 4, True)
+        self.assertEqual(self.svc._active_attempts[self.call_id], "ch-vb")
+        self.assertEqual(self.svc._voicebot_attempt_agent_id[self.call_id], 33)
+        self.assertEqual(self.svc._active_attempt_loop_gens[self.call_id], 4)
+        self.assertNotIn(self.call_id, self.svc._active_attempt_agents)
+
+    def test_stop_distribution_cleans_voicebot_attempt_agent_id(self):
+        self.svc._active_attempts[self.call_id] = "ch-stop"
+        self.svc._voicebot_attempt_agent_id[self.call_id] = 44
+        self.svc._active_attempt_loop_gens[self.call_id] = 5
+
+        self.svc.stop_distribution(
+            self.call_id,
+            cancel_timer=False,
+            hangup_agent_channel=True,
+            dequeue_waiting=False,
+        )
+
+        self.assertNotIn(self.call_id, self.svc._active_attempts)
+        self.assertNotIn(self.call_id, self.svc._voicebot_attempt_agent_id)
+        self.assertNotIn(self.call_id, self.svc._active_attempt_loop_gens)
+        self.svc.ari_client.hangup_channel.assert_called_once_with("ch-stop")
+
+    def test_handle_agent_answer_cleans_voicebot_attempt_agent_id(self):
+        ctx = MagicMock()
+        ctx.agent_id = None
+        ctx.distribution_answer_accepted = False
+        ctx.is_voicebot_transfer = False
+        self.svc.state_store.get.return_value = ctx
+        self.svc._active_attempts[self.call_id] = "ch-answer"
+        self.svc._voicebot_attempt_agent_id[self.call_id] = 55
+        self.svc._active_attempt_loop_gens[self.call_id] = 6
+
+        handled = self.svc.handle_agent_answer(self.call_id, "ch-answer")
+
+        self.assertTrue(handled)
+        self.assertNotIn(self.call_id, self.svc._active_attempts)
+        self.assertNotIn(self.call_id, self.svc._voicebot_attempt_agent_id)
+        self.assertNotIn(self.call_id, self.svc._active_attempt_loop_gens)
+
+
 class TestStartVoicebotBumpsLoopGen(unittest.TestCase):
     def test_source_contains_bump(self):
         src = inspect.getsource(DistributionService.start_voicebot_distribution)

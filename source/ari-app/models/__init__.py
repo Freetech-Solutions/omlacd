@@ -29,6 +29,7 @@ from .ari_events import (
     StasisEndEvent,
     RecordingFinishedEvent,
     PlaybackFinishedEvent,
+    ChannelDtmfReceivedEvent,
     ChannelTransferEvent,
 )
 
@@ -51,6 +52,7 @@ _EVENT_TYPE_MAP: Dict[str, type] = {
     "StasisEnd": StasisEndEvent,
     "RecordingFinished": RecordingFinishedEvent,
     "PlaybackFinished": PlaybackFinishedEvent,
+    "ChannelDtmfReceived": ChannelDtmfReceivedEvent,
     "ChannelTransfer": ChannelTransferEvent,
 }
 
@@ -146,6 +148,7 @@ __all__ = [
     "StasisEndEvent",
     "RecordingFinishedEvent",
     "PlaybackFinishedEvent",
+    "ChannelDtmfReceivedEvent",
     "ChannelTransferEvent",
     # Función factory
     "parse_ari_event",
