@@ -64,7 +64,15 @@ class Settings(BaseSettings):
     )
     REDIS_URL: str = Field(
         ...,
-        description="URL de conexión a Redis (ej. redis://host:6379/0)",
+        description="URL de conexión a Redis (ej. redis://host:6379/0). Sin credenciales; usar REDIS_USERNAME/REDIS_PASSWORD.",
+    )
+    REDIS_USERNAME: str = Field(
+        default="omnileads",
+        description="Usuario ACL Redis (solo si REDIS_PASSWORD está seteado)",
+    )
+    REDIS_PASSWORD: str = Field(
+        default="",
+        description="Password ACL Redis. Vacío = sin AUTH",
     )
 
     # -------------------------------------------------------------------------
@@ -408,6 +416,15 @@ class Settings(BaseSettings):
             return self.REDIS_DIALER_URL
         parsed = urlparse(self.REDIS_URL)
         return urlunparse((parsed.scheme, parsed.netloc, f"/{self.REDIS_DIALER_DB}", "", "", ""))
+
+    def get_redis_auth_kwargs(self) -> dict:
+        """Kwargs username/password para redis-py. Vacío si no hay REDIS_PASSWORD."""
+        if not self.REDIS_PASSWORD:
+            return {}
+        return {
+            "username": self.REDIS_USERNAME or "omnileads",
+            "password": self.REDIS_PASSWORD,
+        }
 
     @property
     def recording_upload_to_s3_enabled(self) -> bool:
