@@ -170,6 +170,7 @@ def _build_redis_client() -> redis.Redis:
         decode_responses=True,
         socket_connect_timeout=2,
         socket_timeout=5,
+        **settings.get_redis_auth_kwargs(),
     )
 
 
