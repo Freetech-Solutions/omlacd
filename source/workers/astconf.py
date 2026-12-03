@@ -149,6 +149,7 @@ class ARI:
         return all_success
 
 OML_SERVER = os.getenv('OMNILEADS_HOSTNAME') or 'localhost'
+OML_INTERNAL_SECRET = os.getenv('OML_INTERNAL_SECRET', '')
 WSURL = f'wss://{OML_SERVER}/consumers/stream/asterisk/conf/updater'
 CONF_FILES_PATH = '/home/omnileads/astconf/'
 ASTERISK_SOUND_FILES = '/home/omnileads/sounds/'
@@ -182,10 +183,12 @@ class WebsocketClient(object):
         self.logger.error(self._log_msg(CONN_LOG))
 
     def _start_websocket_client(self):
-        self.ws = websocket.WebSocketApp(self.ws_url,
-                                         on_message=self.on_message,
-                                         on_error=self.on_error,
-                                         on_close=self.on_close)
+        self.ws = websocket.WebSocketApp(
+            self.ws_url,
+            header={'X-OML-INTERNAL-SECRET': OML_INTERNAL_SECRET},
+            on_message=self.on_message,
+            on_error=self.on_error,
+            on_close=self.on_close)
         self.ws.on_open = self.on_open
 
     def start(self):
