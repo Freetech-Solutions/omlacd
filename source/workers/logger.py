@@ -127,14 +127,19 @@ def init_redis_connection():
         redis_host = os.getenv("REDIS_HOST", "redis")
         redis_port = int(os.getenv("REDIS_PORT", 6379))
         redis_db = 2  # DB 2 para estadísticas de llamadas
-        
-        redis_client = redis.Redis(
-            host=redis_host,
-            port=redis_port,
-            db=redis_db,
-            decode_responses=True,
-            socket_connect_timeout=2
-        )
+        redis_kwargs = {
+            "host": redis_host,
+            "port": redis_port,
+            "db": redis_db,
+            "decode_responses": True,
+            "socket_connect_timeout": 2,
+        }
+        redis_password = os.getenv("REDIS_PASSWORD", "")
+        if redis_password:
+            redis_kwargs["username"] = os.getenv("REDIS_USERNAME", "omnileads")
+            redis_kwargs["password"] = redis_password
+
+        redis_client = redis.Redis(**redis_kwargs)
         # Test de conexión
         redis_client.ping()
         logger.info(f"✅ Conexión a Redis DB 2 inicializada correctamente ({redis_host}:{redis_port})")

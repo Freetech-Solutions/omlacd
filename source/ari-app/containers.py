@@ -57,13 +57,16 @@ class ACDContainer(containers.DeclarativeContainer):
     config = providers.Configuration()
 
     # Redis Client Base (sin circuit breaker, para uso interno)
-    redis_client_base = providers.Singleton(
-        redis.Redis.from_url,
-        url=config.REDIS_URL,
-        decode_responses=True,
-        socket_connect_timeout=2,
-        socket_timeout=2
-    )
+    def _create_redis_client_base():
+        return redis.Redis.from_url(
+            app_settings.REDIS_URL,
+            decode_responses=True,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+            **app_settings.get_redis_auth_kwargs(),
+        )
+
+    redis_client_base = providers.Singleton(_create_redis_client_base)
 
     # Redis del dialer (DB donde está OML:CALLS:{id_camp}:DIALER). El decremento lo realiza naive.py (Dialer Worker); ari-app no modifica esta clave.
     def _create_redis_dialer():
@@ -72,6 +75,7 @@ class ACDContainer(containers.DeclarativeContainer):
             decode_responses=True,
             socket_connect_timeout=2,
             socket_timeout=2,
+            **app_settings.get_redis_auth_kwargs(),
         )
 
     redis_dialer_client = providers.Singleton(_create_redis_dialer)

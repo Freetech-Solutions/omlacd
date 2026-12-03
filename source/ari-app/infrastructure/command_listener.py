@@ -91,12 +91,13 @@ class CommandListener(threading.Thread):
             True si la conexión fue exitosa, False en caso contrario
         """
         try:
-            # Crear cliente Redis desde URL
+            # Crear cliente Redis desde URL (credenciales por kwargs, no en la URL)
             self.redis_client = redis.Redis.from_url(
                 self.redis_url,
                 decode_responses=True,
                 socket_connect_timeout=5,
-                socket_timeout=5
+                socket_timeout=5,
+                **settings.get_redis_auth_kwargs(),
             )
             
             # Verificar conexión
