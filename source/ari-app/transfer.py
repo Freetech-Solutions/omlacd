@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 import threading
 from datetime import datetime
@@ -28,6 +29,7 @@ from state_helpers import (
     resolve_consult_initiator_channel,
 )
 from utils import build_oml_sip_headers
+from services.blacklist import is_phone_blacklisted
 from services.queue_welcome import (
     RESUME_REDISTRIBUTE,
     claim_welcome_resume,
@@ -38,6 +40,12 @@ from services.queue_welcome import (
 # Estados de reporting para blind transfer (ver blind_to_endpoint / on_transfer_leg_start)
 _BLIND_TF_REQUESTED = "requested"
 _BLIND_TF_FINALIZED = "finalized"
+
+# Hardening de destinos en transferencias / 3-way:
+# - Destinos externos (blind_to_endpoint / consult_start sin target_agent_id): solo número telefónico puro.
+# - Participantes 3-way sobre WEBRTC_TRUNK: identificador/extensión limpio (sin @, /, ;, &, espacios).
+_SAFE_EXTERNAL_TARGET_RE = re.compile(r"^\+?[0-9*#]{2,32}$")
+_SAFE_WEBRTC_SIP_NUMBER_RE = re.compile(r"^[A-Za-z0-9._+*#-]{1,64}$")
 
 
 class TransferManager:
@@ -116,6 +124,7 @@ class TransferManager:
         queue_event_manager: Any = None,
         inbound_handler: Any = None,
         recording_service: Any = None,
+        redis_client: Any = None,
     ):
         self.state_store = state_store
         self.ari = ari_client
@@ -126,6 +135,7 @@ class TransferManager:
         self.queue_event_manager = queue_event_manager
         self.inbound_handler = inbound_handler
         self.recording_service = recording_service
+        self.redis_client = redis_client
         # Logger estandarizado por módulo
         self.logger = logging.getLogger(__name__)
         self.asterisk_app = settings.ARI_APP
@@ -1214,6 +1224,64 @@ class TransferManager:
             target_agent_id=target_agent_id
         )
 
+    @staticmethod
+    def _validate_external_target(endpoint: Optional[str]) -> Optional[str]:
+        """
+        Valida que un destino externo de transferencia sea un número telefónico puro.
+        Rechaza protocolos Asterisk (PJSIP/, SIP/, Local/, IAX2/), @trunk/@ip y metacaracteres.
+        """
+        if endpoint is None:
+            return None
+        value = str(endpoint).strip()
+        if not value or not _SAFE_EXTERNAL_TARGET_RE.match(value):
+            return None
+        return value
+
+    @staticmethod
+    def _validate_three_way_sip_number(sip_number: Optional[str]) -> Optional[str]:
+        """
+        Valida un identificador/número limpio para PJSIP/{sip_number}@{WEBRTC_TRUNK}.
+        Rechaza @, /, ;, &, espacios o protocolos inyectados.
+        """
+        if sip_number is None:
+            return None
+        value = str(sip_number).strip()
+        if not value or not _SAFE_WEBRTC_SIP_NUMBER_RE.match(value):
+            return None
+        return value
+
+    def _validate_external_transfer_allowed(
+        self,
+        endpoint: Optional[str],
+        *,
+        operation: str,
+        unique_id: str,
+    ) -> Optional[str]:
+        """
+        Valida formato y DNC (OML:BLACKLIST, fail-closed) para destinos externos.
+        Devuelve el número sanitizado si está permitido, o None si debe bloquearse.
+        """
+        clean_number = self._validate_external_target(endpoint)
+        if not clean_number:
+            self.logger.warning(
+                "⛔ %s bloqueado por endpoint externo inválido (call_id=%s, endpoint=%r)",
+                operation,
+                unique_id,
+                endpoint,
+            )
+            return None
+
+        if is_phone_blacklisted(self.redis_client, clean_number, fail_closed=True):
+            self.logger.warning(
+                "⛔ %s bloqueado por OML:BLACKLIST / fail-closed (call_id=%s, number=%s)",
+                operation,
+                unique_id,
+                clean_number,
+            )
+            return None
+
+        return clean_number
+
     def blind_to_endpoint(
         self,
         unique_id: str, # Puede ser call_id o uniqueid
@@ -1264,6 +1332,18 @@ class TransferManager:
         
         inicio_ts = time.monotonic()
         blind_delay = self._transfer_window_delay_sec(settings.TRANSFER_TIMEOUT)
+
+        # Defensa en profundidad: para destinos externos (sin target_agent_id),
+        # validar antes de tocar locks, MOH o colgar al agente.
+        if target_agent_id is None:
+            clean_endpoint = self._validate_external_transfer_allowed(
+                endpoint,
+                operation="blind_to_endpoint",
+                unique_id=unique_id,
+            )
+            if not clean_endpoint:
+                return False
+            endpoint = clean_endpoint
 
         # 1. BLOQUEO DISTRIBUIDO (Race Condition Protection)
         # Adquirir lock y mantener estado consistente dentro del lock.
@@ -2043,6 +2123,25 @@ class TransferManager:
              del originate.
         """
         
+        # Defensa en profundidad: para destinos externos (sin target_agent_id),
+        # validar antes de crear bridges de consulta o mover al agente.
+        if target_agent_id is None:
+            clean_endpoint = self._validate_external_transfer_allowed(
+                target_endpoint,
+                operation="consult_start",
+                unique_id=unique_id,
+            )
+            if not clean_endpoint:
+                return False
+            target_endpoint = clean_endpoint
+        elif not target_endpoint:
+            self.logger.warning(
+                "⛔ consult_start sin target_endpoint para target_agent_id=%s (call_id=%s)",
+                target_agent_id,
+                unique_id,
+            )
+            return False
+
         # 1. Inicializar consulta dentro del lock para mantener estado consistente
         consult_delay = self._transfer_window_delay_sec(settings.CONSULT_TIMEOUT)
         with self.state_store.lock(unique_id):
@@ -2253,12 +2352,21 @@ class TransferManager:
         y lo registrará en other_channels. Al colgar la llamada se limpian ese canal,
         el agente y la pierna PSTN.
         """
+        clean_sip = self._validate_three_way_sip_number(sip_number)
+        if not clean_sip:
+            self.logger.warning(
+                "⛔ three_way_conf_add bloqueado por sip_number inválido (call_id=%s, sip_number=%r)",
+                call_id,
+                sip_number,
+            )
+            return False
+
         webrtc_trunk = settings.WEBRTC_TRUNK
-        target_endpoint = f"PJSIP/{sip_number}@{webrtc_trunk}"
+        target_endpoint = f"PJSIP/{clean_sip}@{webrtc_trunk}"
         app_args = f"three_way_conf_leg:true,bridge_id:{bridge_id},customer_id:{call_id}"
 
         self.logger.info(
-            f"three_way_conf_add: Originating to sip_number={sip_number} (endpoint={target_endpoint}) "
+            f"three_way_conf_add: Originating to sip_number={clean_sip} (endpoint={target_endpoint}) "
             f"for call_id={call_id}, bridge_id={bridge_id}"
         )
         result = self.ari.originate_channel_op(

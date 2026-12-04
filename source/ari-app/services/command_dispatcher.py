@@ -230,19 +230,24 @@ class CommandDispatcher:
         if not endpoint:
             self.logger.warning(f"blind_to_endpoint missing endpoint for {call_id}")
             return
-            
+
         agent_id = data.get('agent_id')
-        target_agent_id = data.get('target_agent_id')
-        
+        if data.get('target_agent_id'):
+            self.logger.warning(
+                "blind_to_endpoint: ignorando target_agent_id=%r en comando externo para %s "
+                "(usar blind_to_agent para transferencias a agentes)",
+                data.get('target_agent_id'),
+                call_id,
+            )
+
         try:
             agent_id_int = int(agent_id) if agent_id else None
-            target_agent_id_int = int(target_agent_id) if target_agent_id else None
-            
+
             self.transfer_manager.blind_to_endpoint(
                 unique_id=call_id,
                 endpoint=endpoint,
                 agente_id=agent_id_int,
-                target_agent_id=target_agent_id_int
+                target_agent_id=None,
             )
         except ValueError as e:
             self.logger.warning(f"Invalid args for blind_to_endpoint: {e}")
@@ -278,36 +283,54 @@ class CommandDispatcher:
         if not sip_number:
             self.logger.warning(f"three_way_conf: Missing sip_number for call_id={call_id}")
             return
-        sip_number_str = str(sip_number).strip()
+        sip_number_str = TransferManager._validate_three_way_sip_number(sip_number)
         if not sip_number_str:
-            self.logger.warning(f"three_way_conf: sip_number empty for call_id={call_id}")
+            self.logger.warning(
+                f"three_way_conf: sip_number inválido ({sip_number!r}) para call_id={call_id}"
+            )
             return
         self.transfer_manager.three_way_conf_add(call_id=call_id, bridge_id=bridge_id, sip_number=sip_number_str)
 
     def _handle_consult_start(self, call_id: str, data: Dict[str, Any]):
         endpoint = data.get('endpoint')
         target_agent_id = data.get('target_agent_id')
-        
+
         if not endpoint and not target_agent_id:
             self.logger.warning(f"consult_start requires endpoint or target_agent_id for {call_id}")
             return
-            
-        target_endpoint = endpoint
+
+        target_endpoint = None
         target_agent_id_int = None
-        
+
         if target_agent_id:
+            if endpoint:
+                self.logger.warning(
+                    "consult_start: ignorando endpoint=%r porque se especificó target_agent_id=%r (call_id=%s)",
+                    endpoint,
+                    target_agent_id,
+                    call_id,
+                )
             try:
                 target_agent_id_int = int(target_agent_id)
-                if not target_endpoint:
-                    sip_agent = self.agent_status_service.get_sip(str(target_agent_id_int))
-                    if sip_agent:
-                        webrtc_trunk = settings.WEBRTC_TRUNK
-                        target_endpoint = f"PJSIP/{sip_agent}@{webrtc_trunk}"
-                    else:
-                        self.logger.error(f"Could not resolve SIP for agent {target_agent_id_int}")
-            except ValueError:
+            except (ValueError, TypeError):
                 self.logger.warning(f"Invalid target_agent_id: {target_agent_id}")
                 return
+
+            sip_agent = (
+                self.agent_status_service.get_sip(str(target_agent_id_int))
+                if self.agent_status_service
+                else None
+            )
+            clean_sip = TransferManager._validate_three_way_sip_number(sip_agent)
+            if not clean_sip:
+                self.logger.error(
+                    f"Could not resolve valid SIP for agent {target_agent_id_int} (raw={sip_agent!r})"
+                )
+                return
+            webrtc_trunk = settings.WEBRTC_TRUNK
+            target_endpoint = f"PJSIP/{clean_sip}@{webrtc_trunk}"
+        else:
+            target_endpoint = endpoint
 
         self.transfer_manager.consult_start(
             unique_id=call_id,

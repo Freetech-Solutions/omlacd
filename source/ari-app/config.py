@@ -150,6 +150,10 @@ class Settings(BaseSettings):
         default=True,
         description="Verificar certificado SSL en requests al backend (false útil en dev/test con certs autofirmados)",
     )
+    OML_INTERNAL_SECRET: str = Field(
+        default="",
+        description="Secret compartido para autenticar requests internos hacia Django (X-OML-INTERNAL-SECRET)",
+    )
     NODE_ID: str = Field(default_factory=socket.gethostname, description="Identificador del nodo ACD")
 
     RECORDING_ENABLED: bool = Field(default=True, description="Habilitar grabación de llamadas")

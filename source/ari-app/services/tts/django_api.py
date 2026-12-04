@@ -8,6 +8,7 @@ from typing import Any, Optional
 import requests
 
 from config import settings
+from services.omnileads_http import django_internal_headers
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,7 @@ class DjangoApiTtsSynthesizer:
             resp = requests.post(
                 url,
                 json=payload,
+                headers=django_internal_headers(),
                 timeout=self.timeout,
                 verify=self.verify_ssl,
             )
@@ -104,6 +106,7 @@ class DjangoApiTtsSynthesizer:
             requests.post(
                 url,
                 json={"audio": audio_path},
+                headers=django_internal_headers(),
                 timeout=self.timeout,
                 verify=self.verify_ssl,
             )

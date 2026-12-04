@@ -41,6 +41,7 @@ class TestDialToPstnRouteRingtime(unittest.TestCase):
         self.mock_route_validator.get_sip_trunk.return_value = "TroncalSIP0"
         self.mock_route_validator.get_route_ringtime.return_value = 15
         self.mock_call_service.dial_pstn.return_value = "1788190506.0"
+        self.mock_redis.sismember.return_value = False
 
         self.dialing_service = DialingService(
             call_service=self.mock_call_service,

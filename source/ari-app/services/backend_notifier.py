@@ -11,6 +11,7 @@ from typing import Any, Optional
 import requests
 
 from config import settings
+from services.omnileads_http import django_internal_headers
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ def notify_call_blocked(
         response = requests.post(
             url,
             json=payload,
+            headers=django_internal_headers(),
             timeout=REQUEST_TIMEOUT_SECONDS,
             verify=settings.OMNILEADS_VERIFY_SSL,
         )

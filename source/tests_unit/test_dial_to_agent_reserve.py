@@ -59,6 +59,7 @@ class TestDialToAgentReserve(unittest.TestCase):
         self.route = MagicMock()
         self.redis = MagicMock()
         self.redis.set.return_value = True
+        self.redis.sismember.return_value = False
         self.route.validate_route.return_value = (True, "", None)
         self.route.get_sip_trunk.return_value = "SIP_TRUNK"
         self.agent_status.get_sip.return_value = "SIP/1001"

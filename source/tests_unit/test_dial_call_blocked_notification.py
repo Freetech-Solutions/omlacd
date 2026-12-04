@@ -42,6 +42,7 @@ class TestDialToAgentCallBlockedNotification(unittest.TestCase):
         self.mock_route_validator = MagicMock()
 
         self.mock_redis.set.return_value = True  # idempotencia: primera vez no duplicado
+        self.mock_redis.sismember.return_value = False  # no bloqueado por blacklist
         self.mock_agent_status_service.get_sip.return_value = "SIP/1001"
         self.mock_route_validator.validate_route.return_value = (False, None, None)
 

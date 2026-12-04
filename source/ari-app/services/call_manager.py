@@ -11,6 +11,7 @@ validación de idempotencia y validación de rutas para el comando 'dial'.
 
 import json
 import logging
+import re
 import time
 import uuid
 from datetime import datetime
@@ -27,7 +28,17 @@ from idempotency import (
     check_command_idempotency,
     generate_legacy_command_id,
 )
+from services.blacklist import is_phone_blacklisted
 from services.route_validator import RouteValidator, resolve_pstn_originate_timeout
+
+SAFE_PSTN_NUMBER_RE = re.compile(r'^\+?[0-9*#]{1,32}$')
+
+
+def is_valid_pstn_number(number: Any) -> bool:
+    """Valida que un número PSTN no contenga metacaracteres SIP/Asterisk."""
+    if not isinstance(number, str):
+        return False
+    return bool(SAFE_PSTN_NUMBER_RE.match(number))
 
 if TYPE_CHECKING:
     from services.agent_status_service import AgentStatusService
@@ -447,6 +458,27 @@ class CallActionService:
         Returns:
             ID del canal PSTN creado, o None si falla
         """
+        if not is_valid_pstn_number(number):
+            self.logger.warning(
+                "dial_pstn blocked by invalid number format: number=%r campaign=%s",
+                number,
+                metadata.get("id_camp") or metadata.get("campaign_id"),
+            )
+            return None
+
+        # DNC / Lista Robinson: chequear tel_customer (sin prepend) antes de originate.
+        # Sin redis_client no se puede consultar el set; DialingService ya filtra aguas arriba.
+        if self.redis_client is not None:
+            phone_for_dnc = metadata.get("tel_customer") or number
+            if is_phone_blacklisted(self.redis_client, phone_for_dnc, fail_closed=True):
+                self.logger.warning(
+                    "dial_pstn blocked by blacklist: tel_customer=%s number=%s campaign=%s",
+                    metadata.get("tel_customer"),
+                    number,
+                    metadata.get("id_camp") or metadata.get("campaign_id"),
+                )
+                return None
+
         # Usar external_sip_trunk si está disponible, sino usar config.SIP_TRUNK
         _raw_trunk = external_sip_trunk or self.config.get('SIP_TRUNK') or ''
         pstn_gateway = (_raw_trunk.strip() if isinstance(_raw_trunk, str) else str(_raw_trunk or '')).strip()

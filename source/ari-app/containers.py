@@ -289,6 +289,7 @@ class ACDContainer(containers.DeclarativeContainer):
         queue_event_manager=queue_event_manager,
         inbound_handler=inbound_handler,
         recording_service=recording_service,
+        redis_client=redis_client_base,
     )
 
     tts_synthesizer = providers.Singleton(get_tts_synthesizer)

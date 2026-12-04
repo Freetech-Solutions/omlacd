@@ -8,6 +8,7 @@ from typing import Any, Optional
 import requests
 
 from config import settings
+from services.omnileads_http import django_internal_headers
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,7 @@ class DjangoApiPressOneRespuestaClient:
             resp = requests.post(
                 url,
                 json=payload,
+                headers=django_internal_headers(),
                 timeout=self.timeout,
                 verify=self.verify_ssl,
             )
