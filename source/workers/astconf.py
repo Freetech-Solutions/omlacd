@@ -394,10 +394,12 @@ class WebsocketClient(object):
 class RegenerarConfiguracion(object):
     RELOAD_RES_PJSIP = 'res_pjsip.so'
     RELOAD_RES_MOH = 'res_musiconhold.so'
+    RELOAD_APP_AMD = 'app_amd.so'
 
     COMANDOS = {
         'oml_pjsip_trunks.conf': RELOAD_RES_PJSIP,
         'oml_moh.conf': RELOAD_RES_MOH,
+        'oml_amd.conf': RELOAD_APP_AMD,
     }
 
     IGNORED_CONF_FILES = {

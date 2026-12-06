@@ -144,6 +144,14 @@ class Settings(BaseSettings):
         ge=0,
         description="Omitir submit AmdLatency si process-event queued >= este valor (0=off)",
     )
+    AMD_ALLOW_NOTSURE_TO_AGENT: bool = Field(
+        default=False,
+        description="Permite tratar AMDSTATUS=NOTSURE como elegible para distribucion a agente humano en campanas sin voicebot",
+    )
+    AMD_ALLOW_NOTSURE_TO_VOICEBOT: bool = Field(
+        default=False,
+        description="Permite tratar AMDSTATUS=NOTSURE como elegible para distribucion a voicebot en campanas que lo usan",
+    )
     OMNILEADS_HOSTNAME: str = Field(default="nginx", description="Hostname del servidor Django/OMniLeads")
     OMNILEADS_PROTOCOL: str = Field(default="https", description="Protocolo para Django (http/https)")
     OMNILEADS_VERIFY_SSL: bool = Field(
@@ -367,7 +375,12 @@ class Settings(BaseSettings):
         s = (str(v).lower() if v is not None else 'true').strip()
         return s in ('true', '1', 'yes', 'on')
 
-    @field_validator('FAILOVER_DIALPLAN_ENABLED', mode='before')
+    @field_validator(
+        'FAILOVER_DIALPLAN_ENABLED',
+        'AMD_ALLOW_NOTSURE_TO_AGENT',
+        'AMD_ALLOW_NOTSURE_TO_VOICEBOT',
+        mode='before',
+    )
     @classmethod
     def _failover_dialplan_enabled_bool(cls, v: object) -> bool:
         """Acepta 'true', '1', 'yes', 'on' como True; default False si vacío."""
