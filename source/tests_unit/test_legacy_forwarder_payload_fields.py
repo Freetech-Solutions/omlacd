@@ -409,6 +409,42 @@ def test_handle_dial_event_skips_ringing_to_pstn():
     assert forwarder.client.submit_job.call_count == 0
 
 
+def test_handle_dial_event_skips_progress_to_pstn():
+    pending_store = _pending_pstn("PJSIP-PROG")
+    event = {
+        "type": "Dial",
+        "dialstatus": "PROGRESS",
+        "dialstring": "11445566@trunk",
+        "peer": {
+            "id": "PJSIP-PROG",
+            "dialplan": {"app_data": "(Outgoing Line)"},
+        },
+    }
+    forwarder = LegacyEventForwarder(pending_dial_store=pending_store)
+    forwarder.client = MagicMock()
+    forwarder.handle_dial_event(event)
+    assert forwarder.client.submit_job.call_count == 0
+    # refresh de metadata igual ocurre antes del skip
+    assert pending_store.get("PJSIP-PROG") is not None
+
+
+def test_handle_dial_event_skips_proceeding_to_pstn():
+    pending_store = _pending_pstn("PJSIP-PROC")
+    event = {
+        "type": "Dial",
+        "dialstatus": "PROCEEDING",
+        "dialstring": "11445566@trunk",
+        "peer": {
+            "id": "PJSIP-PROC",
+            "dialplan": {"app_data": "(Outgoing Line)"},
+        },
+    }
+    forwarder = LegacyEventForwarder(pending_dial_store=pending_store)
+    forwarder.client = MagicMock()
+    forwarder.handle_dial_event(event)
+    assert forwarder.client.submit_job.call_count == 0
+
+
 def test_handle_dial_event_skips_empty_dialstatus_to_agent():
     pending_store = _pending_pstn("PJSIP-AGT-EMPTY", channel_type="to_agent")
     event = {
@@ -759,6 +795,23 @@ def test_submit_dial_amd_embeds_amd_duration():
     assert payload["id_campaign"] == "5"
     assert payload["contact_id"] == "99"
     assert "attempt_id" not in payload
+
+
+def test_submit_dial_amd_hangup_dialstatus():
+    """Hangup mid-AMD envía dialstatus=EXIT_AMD_HANGUP (no AMD/Contestador)."""
+    forwarder = LegacyEventForwarder()
+    forwarder.client = MagicMock()
+    forwarder.submit_dial_amd(
+        "5",
+        "99",
+        "11001100",
+        callid="c-amd-hangup-1",
+        dialstatus="EXIT_AMD_HANGUP",
+    )
+    assert forwarder.client.submit_job.call_count == 1
+    payload = _decode_payload(forwarder.client.submit_job.call_args_list[0])
+    assert payload["type"] == "Dial"
+    assert payload["dialstatus"] == "EXIT_AMD_HANGUP"
 
 
 def test_submit_dial_amd_echoes_attempt_id():

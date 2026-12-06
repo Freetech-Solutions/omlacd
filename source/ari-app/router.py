@@ -1124,9 +1124,10 @@ class AcDRouter:
         pending_amd: Dict[str, Any],
         meta: Optional[Dict[str, Any]],
     ) -> bool:
-        """Hangup durante [amd]: CDR EXIT_AMD + Dial AMD al dialer (callid de negocio).
+        """Hangup durante [amd]: CDR EXIT_AMD_HANGUP + Dial EXIT_AMD_HANGUP al dialer.
 
-        Returns True si se envió Dial AMD (cupo liberado en dialer; no reenviar Destroy).
+        Returns True si se envió Dial fail (cupo liberado en dialer; no reenviar Destroy).
+        Distinto de EXIT_AMD (amd_done no-humano / contestador detectado).
         """
         meta = meta or {}
         id_camp = pending_amd.get("id_camp") or meta.get("id_camp") or meta.get("campaign_id") or ""
@@ -1151,7 +1152,7 @@ class AcDRouter:
         uniqueid = pending_amd.get("uniqueid") or channel_id
         end_iso = datetime.now().astimezone().isoformat()
         self.logger.info(
-            "ChannelDestroyed durante AMD: EXIT_AMD callid=%s channel_id=%s camp=%s contact=%s",
+            "ChannelDestroyed durante AMD: EXIT_AMD_HANGUP callid=%s channel_id=%s camp=%s contact=%s",
             call_id,
             channel_id,
             id_camp,
@@ -1184,7 +1185,7 @@ class AcDRouter:
                         call_data["numero_origen"] = trunk_callerid
                 self.reporter.log_segment_end(
                     call_data=call_data,
-                    event_final=HangupCause.EXIT_AMD.value,
+                    event_final=HangupCause.EXIT_AMD_HANGUP.value,
                     is_transfer=False,
                     quien_corto=0,
                     uniqueid=uniqueid,
@@ -1203,15 +1204,15 @@ class AcDRouter:
                 )
             except Exception as e:
                 self.logger.warning(
-                    "Error reportando EXIT_AMD (hangup durante AMD) channel_id=%s: %s",
+                    "Error reportando EXIT_AMD_HANGUP (hangup durante AMD) channel_id=%s: %s",
                     channel_id,
                     e,
                     exc_info=True,
                 )
         dial_amd_submitted = False
         if self.legacy_forwarder and id_camp:
-            # Hangup durante/tras AMD no-HUMAN: un solo job Dial AMD + latencia embebida (P0).
-            # No reenviar ChannelDestroyed: el dialer libera cupo en Dial AMD.
+            # Hangup mid-AMD: Dial EXIT_AMD_HANGUP (fail contacto, no Contestador).
+            # No reenviar ChannelDestroyed: el dialer libera cupo en ese Dial.
             amd_duration = self.legacy_forwarder.compute_amd_duration_sec(
                 pending_amd.get("amd_start_ts"), end_iso,
             )
@@ -1221,6 +1222,7 @@ class AcDRouter:
                 tel_customer or "",
                 callid=call_id or "",
                 amd_duration=amd_duration,
+                dialstatus=HangupCause.EXIT_AMD_HANGUP.value,
             )
             self.legacy_forwarder.cleanup_pending_dial(channel_id)
             dial_amd_submitted = True
@@ -1526,7 +1528,7 @@ class AcDRouter:
                 pending_amd = None if pstn_cleaned_by_app else self._load_pending_amd(channel_id)
                 if pending_amd:
                     # Canal en [amd]: StasisEnd al redirigir deja sin contexto. Si cuelga
-                    # ahí, no inventar EXIT_ANSWERED. Reportar EXIT_AMD + Dial AMD para
+                    # ahí, no inventar EXIT_ANSWERED. Reportar EXIT_AMD_HANGUP + Dial fail para
                     # que el primer originate deje CDR y saque el contacto de SELECTED.
                     if self._report_exit_amd_on_channel_destroyed(
                         channel_id, pending_amd, meta,

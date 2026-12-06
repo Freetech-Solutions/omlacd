@@ -526,7 +526,24 @@ class CallActionService:
                 raw_amd = self.redis_client.hget(f"OML:CAMP:{id_camp_meta}", "AMD")
                 if isinstance(raw_amd, bytes):
                     raw_amd = raw_amd.decode("utf-8", errors="ignore")
-                amd_enabled = str(raw_amd or "").strip().lower() in ("true", "1", "yes")
+                # Fallback case-insensitive + clave plana OML:CAMP:{id}:AMD
+                # (alineado con campaign_config) para diferir Dial ANSWER a
+                # on_amd_done cuando AMD está activo.
+                if raw_amd is None or str(raw_amd).strip() == "":
+                    raw_amd = self.redis_client.hget(
+                        f"OML:CAMP:{id_camp_meta}", "amd",
+                    )
+                    if isinstance(raw_amd, bytes):
+                        raw_amd = raw_amd.decode("utf-8", errors="ignore")
+                if raw_amd is None or str(raw_amd).strip() == "":
+                    raw_amd = self.redis_client.get(
+                        f"OML:CAMP:{id_camp_meta}:AMD",
+                    )
+                    if isinstance(raw_amd, bytes):
+                        raw_amd = raw_amd.decode("utf-8", errors="ignore")
+                amd_enabled = str(raw_amd or "").strip().lower() in (
+                    "true", "1", "yes",
+                )
             except Exception:
                 amd_enabled = False
         metadata_with_amd = {**metadata, "amd": "1" if amd_enabled else "0"}

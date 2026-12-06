@@ -24,6 +24,7 @@ FINAL_STATES = {
     HangupCause.EXIT_ANSWERED.value, HangupCause.EXIT_SHORTCALL.value, HangupCause.EXIT_ABANDON.value,
     HangupCause.EXIT_TIMEOUT.value, HangupCause.EXIT_HANDOFF_ABANDON.value,
     HangupCause.EXIT_HANDOFF_TIMEOUT.value, HangupCause.EXIT_AMD.value,
+    HangupCause.EXIT_AMD_HANGUP.value,
     HangupCause.BUSY.value, HangupCause.CONGESTION.value, HangupCause.CHANUNAVAIL.value,
     HangupCause.NOANSWER.value, HangupCause.CANCEL.value,
     HangupCause.DECLINED.value, HangupCause.REJECTED.value, HangupCause.NOT_FOUND.value,
@@ -222,6 +223,7 @@ def is_finalization_event(event_name):
         HangupCause.EXIT_TIMEOUT.value,
         HangupCause.EXIT_HANDOFF_TIMEOUT.value, HangupCause.EXIT_ABANDON.value,
         HangupCause.EXIT_HANDOFF_ABANDON.value, HangupCause.BLACKLIST.value, HangupCause.EXIT_AMD.value,
+        HangupCause.EXIT_AMD_HANGUP.value,
         HangupCause.NONDIALPLAN.value, HangupCause.ORIGINATE_FAILED.value, 'INVALID_NUMBER',
         HangupCause.COMPLETEAGENT.value, HangupCause.COMPLETEOUTNUM.value, HangupCause.HANGUP.value
     ]
@@ -581,6 +583,7 @@ def insert_llamada_resumen(message):
         # forzar hangup_cause SYSTEM en interactions_summary
         if event_name in (
             HangupCause.EXIT_AMD.value,
+            HangupCause.EXIT_AMD_HANGUP.value,
             HangupCause.EXIT_SHORTCALL.value,
             HangupCause.NONDIALPLAN.value,
             HangupCause.ORIGINATE_FAILED.value,
@@ -764,6 +767,7 @@ CAMP_DIALER_NO_CONTACT_EVENTS = frozenset([
     HangupCause.EXIT_ABANDON.value, HangupCause.EXIT_TIMEOUT.value,
     HangupCause.EXIT_HANDOFF_ABANDON.value, HangupCause.EXIT_HANDOFF_TIMEOUT.value,
     HangupCause.EXIT_AMD.value,
+    HangupCause.EXIT_AMD_HANGUP.value,
     HangupCause.BLACKLIST.value, HangupCause.ERROR.value, HangupCause.NONDIALPLAN.value,
     HangupCause.ORIGINATE_FAILED.value,
     'INVALID_NUMBER', 'ABANDON', 'ABANDONWEL',

@@ -222,7 +222,7 @@ class LegacyEventForwarder:
 
         dialstatus = event.get("dialstatus")
         is_pstn = channel_type in (ChannelType.TO_PSTN.value, "to_pstn")
-        if dialstatus in (None, "", "RINGING"):
+        if dialstatus in (None, "", "RINGING", "PROGRESS", "PROCEEDING"):
             self.logger.debug(
                 "Skip Dial progress dialstatus=%r (no process-event)",
                 dialstatus,
@@ -1213,21 +1213,23 @@ class LegacyEventForwarder:
         callid: Optional[str] = None,
         amd_duration: Optional[float] = None,
         attempt_id: Optional[str] = None,
+        dialstatus: str = "AMD",
     ) -> None:
         """
-        Envía a process-event un evento Dial con dialstatus=AMD para que el dialer
-        trate el resultado AMD MACHINE (contestador) como fallo de marcado
-        (set_contact_status, decrement, send-reports). Usado cuando AMD declara
-        la llamada como no HUMAN.
+        Envía a process-event un evento Dial para fallo AMD.
+
+        dialstatus default "AMD" (contestador / amd_done no-humano).
+        Hangup mid-AMD usa dialstatus="EXIT_AMD_HANGUP" (fail contacto, no Contestador).
 
         P0: si amd_duration está presente se embebe en el mismo job (el dialer
         actualiza AMD_LATENCY sin job AmdLatency separado).
         M0: attempt_id opcional (eco; el dialer no keyea DECR por él aún).
         """
+        status = (dialstatus or "AMD").strip() or "AMD"
         base_payload: Dict[str, Any] = {
             "type": "Dial",
             "call_type": "to_pstn",
-            "dialstatus": "AMD",
+            "dialstatus": status,
             "callid": callid or "",
         }
         if amd_duration is not None:
@@ -1257,7 +1259,8 @@ class LegacyEventForwarder:
             summary={"campaign_id": campaign_id, "contact_id": contact_id},
         )
         self.logger.debug(
-            "Forwarded Dial AMD to Gearman: campaign_id=%s contact_id=%s amd_duration=%s",
+            "Forwarded Dial %s to Gearman: campaign_id=%s contact_id=%s amd_duration=%s",
+            status,
             campaign_id,
             contact_id,
             payload_dict.get("amd_duration"),

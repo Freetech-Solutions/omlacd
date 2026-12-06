@@ -1661,11 +1661,16 @@ class ProgressiveCampaignHandler(BaseHandler):
                 pending_data.get("amd_start_ts"), end_iso,
             )
 
-        if amd_status.upper() != "HUMAN":
+        allow_distribution, amd_policy_reason = self._is_amd_result_allowed_for_distribution(
+            amd_status=amd_status,
+            voicebot_enabled=bool(pending_data.get("voicebot")),
+        )
+        if not allow_distribution:
             logger.info(
-                "ProgressiveCampaignHandler.on_amd_done: AMD resultado no HUMAN (status=%s, cause=%s), colgando canal %s",
+                "ProgressiveCampaignHandler.on_amd_done: AMD resultado no elegible (status=%s, cause=%s, policy=%s), colgando canal %s",
                 amd_status,
                 amd_cause,
+                amd_policy_reason,
                 channel_id,
             )
             # Registrar EXIT_AMD en interactions_summary (vía acd-log-processor)
@@ -1755,6 +1760,14 @@ class ProgressiveCampaignHandler(BaseHandler):
             except Exception:
                 pass
             return
+
+        if amd_status.strip().upper() == "NOTSURE":
+            logger.info(
+                "ProgressiveCampaignHandler.on_amd_done: AMD NOTSURE aceptado para distribucion (policy=%s, cause=%s, channel=%s)",
+                amd_policy_reason,
+                amd_cause,
+                channel_id,
+            )
 
         # HUMAN: métrica AmdLatency (sujeta a backpressure de cola).
         if self.legacy_forwarder and id_camp is not None and amd_duration is not None:
@@ -1930,6 +1943,24 @@ class ProgressiveCampaignHandler(BaseHandler):
             campaign_cfg=campaign_cfg,
             context_already_registered=True,
         )
+
+    def _is_amd_result_allowed_for_distribution(
+        self,
+        amd_status: str,
+        voicebot_enabled: bool,
+    ) -> tuple[bool, str]:
+        normalized_status = (amd_status or "").strip().upper()
+        if normalized_status == "HUMAN":
+            return True, "human"
+        if normalized_status != "NOTSURE":
+            return False, "non_human"
+        if voicebot_enabled:
+            if settings.AMD_ALLOW_NOTSURE_TO_VOICEBOT:
+                return True, "notsure_voicebot_enabled"
+            return False, "notsure_voicebot_blocked"
+        if settings.AMD_ALLOW_NOTSURE_TO_AGENT:
+            return True, "notsure_agent_enabled"
+        return False, "notsure_agent_blocked"
 
     def on_up(self, event: BaseARIEvent) -> None:
         pass
