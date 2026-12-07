@@ -600,16 +600,19 @@ class TestRedisUpdates(unittest.TestCase):
             "data": {"id": "leg-new"},
         }
 
-        with patch("transfer.active_agent_channel", side_effect=_active_ch), patch.object(
+        with patch("transfer.active_agent_channel", side_effect=_active_ch), patch(
+            "transfer.is_phone_blacklisted", return_value=False
+        ), patch.object(
             manager, "_originate_transfer_leg", return_value="leg-new"
         ), patch.object(manager, "_start_moh"), patch.object(
             manager, "_log_transfer_result"
         ), patch.object(manager, "_verify_state_integrity", return_value=True):
             # First lock starts with transfer_in_progress=False; code sets it True
             # so the second lock verification sees transfer_in_progress=True.
+            # Destino externo: solo número puro (hardening pentest; Django rechaza PJSIP/...).
             result = manager.blind_to_endpoint(
                 unique_id=call_id,
-                endpoint="PJSIP/100@trunk",
+                endpoint="1155667788",
                 agente_id=77,
             )
 
