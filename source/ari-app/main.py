@@ -837,6 +837,7 @@ class ARIApp:
                         "Shutdown: enviados %s eventos ORIGINATE_FAILED por pending_dial pendiente",
                         flushed,
                     )
+                legacy_forwarder.stop(timeout=1.0)
             except Exception as e:
                 logger.warning("Shutdown: no se pudo vaciar pending_dial metadata: %s", e)
             try:

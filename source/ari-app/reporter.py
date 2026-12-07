@@ -115,7 +115,10 @@ class ACDReporter:
                 f"Fallo al enviar evento {event_type} (call_id={call_id}): {e}. "
                 f"Payload: {json.dumps(payload, default=str)[:500]}"
             )
-            self.gm_client = None
+            # Cliente inyectado (AsyncGearmanPublisher): no anular, _connect() no
+            # lo recrea y se perderían todos los reportes hasta reiniciar.
+            if not self._injected_client:
+                self.gm_client = None
 
     # --------------------------------------------------------------------------
     # MÉTODOS PARA: reportes_app_interaction_log

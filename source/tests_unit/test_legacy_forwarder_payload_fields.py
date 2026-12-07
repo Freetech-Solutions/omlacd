@@ -840,3 +840,118 @@ def test_submit_amd_latency_skipped_on_backlog():
     forwarder.submit_amd_latency("5", 3.2, callid="c-lat-1")
     forwarder.client.submit_job.assert_not_called()
 
+
+def test_fetch_process_event_queued_never_blocks_caller_thread(monkeypatch):
+    """
+    submit_amd_latency / fetch_process_event_queued(force=False) corre en el
+    hilo EventLoop: nunca debe abrir sockets TCP en el hilo llamador, ni
+    siquiera cuando Gearman tarda o falla con OSError.
+    """
+    import threading
+    import time
+    import services.legacy_forwarder as lf_mod
+
+    caller_ident = threading.get_ident()
+    socket_threads = []
+    release = threading.Event()
+
+    def _slow_failing_connect(addr, timeout=1.5):
+        socket_threads.append(threading.get_ident())
+        release.wait(timeout=0.5)
+        raise OSError("gearman unreachable")
+
+    monkeypatch.setattr(lf_mod.socket, "create_connection", _slow_failing_connect)
+
+    forwarder = LegacyEventForwarder(gearman_client=MagicMock())
+    try:
+        t0 = time.monotonic()
+        for _ in range(10):
+            assert forwarder.fetch_process_event_queued() is None
+            forwarder.submit_amd_latency("5", 1.1, callid="c-nb")
+        elapsed = time.monotonic() - t0
+        # 10 llamadas desde EventLoop deben completarse en milisegundos, no en 1.5s*10.
+        assert elapsed < 0.2
+        release.set()
+        time.sleep(0.05)
+        assert caller_ident not in socket_threads
+        assert forwarder.client.submit_job.call_count == 10
+    finally:
+        release.set()
+        forwarder.stop(timeout=1.0)
+
+
+def test_probe_process_event_queued_negative_cache_and_backlog(monkeypatch):
+    """
+    Tanto OSError como la ausencia de `process-event` en `status` actualizan
+    la caché negativa (`probed=True, queued=None`), y cuando `status` reporta
+    backlog el poller publica el entero que activa el skip de AmdLatency.
+    """
+    import time
+    import services.legacy_forwarder as lf_mod
+
+    class _FakeSock:
+        def __init__(self, payload: bytes):
+            self._payload = payload
+            self._sent = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def sendall(self, data: bytes):
+            assert data == b"status\n"
+
+        def settimeout(self, _t: float):
+            pass
+
+        def recv(self, _n: int) -> bytes:
+            if self._sent:
+                return b""
+            self._sent = True
+            return self._payload
+
+    forwarder = LegacyEventForwarder(gearman_client=MagicMock())
+    # Evitar que el hilo background pise las aserciones determinísticas.
+    monkeypatch.setattr(forwarder, "_ensure_status_poller_started", lambda: None)
+
+    # 1) OSError → caché negativa grabada.
+    def _raise_oserror(addr, timeout=1.5):
+        raise OSError("conn refused")
+
+    monkeypatch.setattr(lf_mod.socket, "create_connection", _raise_oserror)
+    assert forwarder._probe_process_event_queued_once() is None
+    assert forwarder._process_event_queued_cache["probed"] is True
+    assert forwarder._process_event_queued_cache["queued"] is None
+    assert forwarder.fetch_process_event_queued() is None
+
+    # 2) `status` válido pero sin línea `process-event` → caché negativa grabada.
+    monkeypatch.setattr(
+        lf_mod.socket,
+        "create_connection",
+        lambda addr, timeout=1.5: _FakeSock(b"other-worker\t5\t1\t2\n.\n"),
+    )
+    assert forwarder._probe_process_event_queued_once() is None
+    assert forwarder._process_event_queued_cache["probed"] is True
+    assert forwarder._process_event_queued_cache["queued"] is None
+    assert forwarder.fetch_process_event_queued() is None
+
+    # 3) `status` con backlog alto → should_skip_amd_latency() activa skip.
+    monkeypatch.setattr(
+        lf_mod.socket,
+        "create_connection",
+        lambda addr, timeout=1.5: _FakeSock(b"process-event\t180\t4\t4\n.\n"),
+    )
+    assert forwarder._probe_process_event_queued_once() == 180
+    assert forwarder.fetch_process_event_queued() == 180
+    assert forwarder.should_skip_amd_latency() is True
+    forwarder.submit_amd_latency("5", 2.0, callid="c-skip")
+    forwarder.client.submit_job.assert_not_called()
+
+    # 4) Muestra obsoleta (> stale_limit) → vuelve a fail-open.
+    forwarder._process_event_queued_cache["ts"] = time.monotonic() - 60.0
+    assert forwarder.fetch_process_event_queued() is None
+    assert forwarder.should_skip_amd_latency() is False
+
+
