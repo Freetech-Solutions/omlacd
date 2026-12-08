@@ -476,19 +476,7 @@ class ManualCallHandler(BaseHandler):
                     logging.error(f"Error adding channel {channel_id} to bridge {bridge_id}: {e}", exc_info=True)
                     # No marcamos el flag si falla la operación ARI
 
-        if self.agent_status_service:
-            # Usar el call_id capturado dentro del lock en lugar de context.call_id
-            with self.state_store.lock(call_id_for_agent_status):
-                # Recargar contexto para asegurar datos frescos
-                fresh_context = self.state_store.get(call_id_for_agent_status)
-                if fresh_context and fresh_context.agent_id:
-                    self.agent_status_service.set_oncall(
-                        agent_id=fresh_context.agent_id,
-                        call_id=fresh_context.call_id,
-                        bridge_id=fresh_context.bridge_id,
-                        campaign_id=fresh_context.id_camp,
-                        contact_number=fresh_context.phone_number
-                    )
+        self._confirm_manual_agent_oncall(call_id_for_agent_status)
         return True
 
     def _extract_call_data(self, args_dict: Dict[str, Any], channel_id: str) -> Dict[str, Any]:
@@ -654,6 +642,13 @@ class ManualCallHandler(BaseHandler):
                 fresh_context.pstn_channel = pstn_channel_id
                 # Actualizar también el objeto local por si se usa después (aunque es mejor no confiar en él)
                 context.pstn_channel = pstn_channel_id
+                pending_store = getattr(self.call_service, "pending_dial_store", None)
+                if pending_store:
+                    pending_meta = pending_store.get(str(pstn_channel_id)) or {}
+                    chosen_cid = pending_meta.get("pstn_callerid")
+                    if chosen_cid:
+                        fresh_context.pstn_callerid = str(chosen_cid)
+                        context.pstn_callerid = str(chosen_cid)
                 self.state_store.register_unsafe(call_id, fresh_context)
                 logging.info(f"✅ Contexto actualizado de forma segura con PSTN channel {pstn_channel_id}")
 
@@ -795,13 +790,14 @@ class ManualCallHandler(BaseHandler):
 
             self._report_dial_event(event, call_id, channel_id, channel, call_data, context)
 
+            # DIALING + NODE_ID/CALLID ya aquí (transfer Pub/Sub); ONCALL al answer.
             if self.agent_status_service and call_data['id_agent']:
-                self.agent_status_service.set_oncall(
+                self.agent_status_service.set_dial_call(
                     agent_id=call_data['id_agent'],
                     call_id=call_id,
                     bridge_id=bridge_id,
                     campaign_id=call_data.get('id_camp'),
-                    contact_number=call_data.get('tel_customer')
+                    contact_number=call_data.get('tel_customer'),
                 )
 
         except Exception as e:
@@ -812,9 +808,10 @@ class ManualCallHandler(BaseHandler):
         """
         Answer real de la pierna PSTN creada con create+dial.
 
-        El agente ya se marca en StasisStart. La PSTN solo se marca acá,
-        cuando el canal pasa a Up (200). El originate clásico ya dejó
-        pstn_answered_ts en StasisStart y esta llamada queda en no-op.
+        El agente queda en DIALING en StasisStart; ONCALL al bridge PSTN.
+        La PSTN solo se marca acá cuando el canal pasa a Up (200). El
+        originate clásico ya dejó pstn_answered_ts en StasisStart y esta
+        llamada queda en no-op.
         """
         channel_id = self._channel_id_from_event(event)
         if not channel_id:
@@ -861,7 +858,7 @@ class ManualCallHandler(BaseHandler):
             self._bridge_pstn_if_needed(call_id, bridge_id, channel_id)
 
     def on_pstn_answered(self, channel_id: str, call_id: Optional[str] = None) -> None:
-        """Marca el answer PSTN (200 / estado Up) y asegura el bridge."""
+        """Marca el answer PSTN (200 / estado Up), bridge y ONCALL (create+dial)."""
         context = self._manual_context_for_pstn(channel_id, call_id)
         if not context or not context.call_id:
             return
@@ -877,6 +874,31 @@ class ManualCallHandler(BaseHandler):
         self._stop_ringback(call_id)
         if needs_bridge and bridge_id:
             self._bridge_pstn_if_needed(call_id, bridge_id, channel_id)
+        # create+dial: StasisStart llega en Down → ONCALL solo acá (no en _handle_pstn_leg_start).
+        self._confirm_manual_agent_oncall(call_id)
+
+    def _confirm_manual_agent_oncall(self, call_id: str) -> None:
+        """DIALING→ONCALL con NODE_ID/CALLID/BRIDGE al consolidar answer PSTN."""
+        if not self.agent_status_service or not call_id:
+            return
+        with self.state_store.lock(call_id):
+            fresh = self.state_store.get(call_id)
+            if not fresh or not fresh.agent_id:
+                return
+            confirmed = self.agent_status_service.try_set_oncall(
+                agent_id=fresh.agent_id,
+                call_id=fresh.call_id,
+                bridge_id=fresh.bridge_id,
+                campaign_id=fresh.id_camp,
+                contact_number=fresh.phone_number,
+            )
+            if not confirmed:
+                logging.warning(
+                    "ManualCallHandler: try_set_oncall rechazado para "
+                    "agente %s call_id=%s",
+                    fresh.agent_id,
+                    fresh.call_id,
+                )
 
     def _mark_pstn_answered(self, call_id: str, channel_id: str):
         with self.state_store.lock(call_id):
@@ -1224,6 +1246,7 @@ class ManualCallHandler(BaseHandler):
                 )
             if getattr(fresh_context, "transfer_in_progress", False):
                 fresh_context.transfer_in_progress = False
+                fresh_context.transfer_deadline_ts = None
                 self.state_store.register_unsafe(call_id, fresh_context)
         for abort_ch in channels_to_abort:
             try:
@@ -1279,9 +1302,12 @@ class ManualCallHandler(BaseHandler):
             'ts_answer_iso': context.pstn_answered_ts or context.agent_answered_ts,
         }
         if call_type == 1 and context.id_camp and self.route_validator:
-            trunk_callerid = self.route_validator.get_trunk_callerid(
+            from services.route_validator import resolve_numero_origen
+            trunk_callerid = resolve_numero_origen(
+                self.route_validator,
                 context.id_camp,
                 override_route_id=getattr(context, "effective_route_id", None),
+                context=context,
             )
             if trunk_callerid is not None:
                 call_data['numero_origen'] = trunk_callerid
@@ -1501,6 +1527,129 @@ class ManualCallHandler(BaseHandler):
                         logging.debug(f"⚠️ destroy_bridge retornó False para bridge {bridge_id}")
                 except Exception as e:
                     logging.error(f"❌ Error al destruir bridge {bridge_id}: {e}", exc_info=True)
+
+    def finalize_manual_pstn_end(
+        self,
+        context: CallContext,
+        channel_id: str,
+        source: str = "",
+    ) -> bool:
+        """
+        Cierre unificado para hangup por comando (API HangUpCallView).
+
+        Delega reporte + stop recording + POSTCALL + unregister en
+        ``_process_call_end`` (misma semántica que colgar desde el fono) y
+        asegura hangup de piernas ARI restantes (el fono no envió BYE).
+
+        Retorna True si este flujo se encargó del cierre (o lo intentó tras
+        ganar el camino de reporte). False si la llamada ya no existe / ya
+        estaba finalizada (CommandDispatcher no debe caer al hangup legado).
+        """
+        call_id = getattr(context, "call_id", None)
+        if not call_id:
+            return False
+
+        preview = self.state_store.get(call_id)
+        if not preview:
+            logging.info(
+                "finalize_manual_pstn_end: contexto inexistente call_id=%s source=%s",
+                call_id,
+                source or "unknown",
+            )
+            return False
+        if getattr(preview, "call_ended", False):
+            logging.info(
+                "finalize_manual_pstn_end: llamada %s ya finalizada (source=%s)",
+                call_id,
+                source or "unknown",
+            )
+            return False
+
+        # API = agente corta: preferir pierna de agente para quien_corto=1
+        hangup_channel = (
+            active_agent_channel(preview)
+            or getattr(preview, "agent_connected_channel", None)
+            or getattr(preview, "agent_attempt_channel", None)
+            or (str(channel_id).strip() if channel_id else None)
+            or getattr(preview, "pstn_channel", None)
+        )
+        if not hangup_channel or not str(hangup_channel).strip():
+            logging.warning(
+                "finalize_manual_pstn_end: sin canal para call_id=%s source=%s",
+                call_id,
+                source or "unknown",
+            )
+            return False
+
+        hangup_channel = str(hangup_channel).strip()
+        logging.info(
+            "finalize_manual_pstn_end: cerrando call_id=%s channel=%s source=%s",
+            call_id,
+            hangup_channel,
+            source or "unknown",
+        )
+
+        try:
+            # cause 16 = Normal Clearing → EXIT_ANSWERED si contestada, HANGUP/CANCEL si no
+            self._process_call_end(
+                event=None,
+                context=preview,
+                channel_id=hangup_channel,
+                cause=16,
+                cause_txt="Normal Clearing",
+            )
+        except Exception:
+            logging.exception(
+                "finalize_manual_pstn_end: error en _process_call_end call_id=%s source=%s",
+                call_id,
+                source or "unknown",
+            )
+            return False
+
+        # Asegurar hangup de piernas que siguen vivas (API no genera BYE del softphone).
+        # _cleanup_bridge_and_channels con quien_corto=1 cuelga PSTN solo si contestó;
+        # aquí cubrimos agente + PSTN remanentes de forma idempotente.
+        legs_to_hangup = set()
+        for leg in list(distinct_agent_leg_ids(preview)):
+            if isinstance(leg, str) and leg.strip():
+                legs_to_hangup.add(leg.strip())
+        pstn = getattr(preview, "pstn_channel", None)
+        if isinstance(pstn, str) and pstn.strip():
+            legs_to_hangup.add(pstn.strip())
+        for leg in legs_to_hangup:
+            try:
+                ok = self.ari_client.hangup_channel(leg)
+                if ok:
+                    logging.debug(
+                        "finalize_manual_pstn_end: hangup_channel %s call_id=%s",
+                        leg,
+                        call_id,
+                    )
+            except Exception as e:
+                logging.debug(
+                    "finalize_manual_pstn_end: hangup_channel %s call_id=%s: %s",
+                    leg,
+                    call_id,
+                    e,
+                )
+
+        bridge_id = getattr(preview, "bridge_id", None)
+        if isinstance(bridge_id, str) and bridge_id.strip():
+            try:
+                self._stop_active_recording(preview, bridge_id.strip())
+            except Exception:
+                pass
+            try:
+                self.ari_client.destroy_bridge(bridge_id.strip())
+            except Exception as e:
+                logging.debug(
+                    "finalize_manual_pstn_end: destroy_bridge %s call_id=%s: %s",
+                    bridge_id,
+                    call_id,
+                    e,
+                )
+
+        return True
 
     def _process_call_end(self, event, context: CallContext, channel_id: Optional[str],
                           cause: Optional[int], cause_txt: Optional[str],

@@ -25,6 +25,7 @@ from models import (
     StasisEndEvent,
     RecordingFinishedEvent,
     PlaybackFinishedEvent,
+    ChannelDtmfReceivedEvent,
     ChannelTransferEvent,
 )
 from reporter import ACDReporter
@@ -40,6 +41,7 @@ from state_helpers import (
     active_agent_channel,
     call_transfer_routing_active,
     is_pstn_hangup_during_blind_transfer_ringing,
+    is_transfer_window_expired,
     locked_context_by_channel,
     is_channel_in_context,
     resolve_consult_initiator_channel,
@@ -337,6 +339,9 @@ class AcDRouter:
             elif event_type == 'PlaybackFinished':
                 if isinstance(event, PlaybackFinishedEvent):
                     self._handle_playback_finished(event)
+            elif event_type == 'ChannelDtmfReceived':
+                if isinstance(event, ChannelDtmfReceivedEvent):
+                    self._handle_channel_dtmf_received(event)
             elif event_type == 'ChannelHold':
                 if isinstance(event, ChannelHoldEvent):
                     self._handle_channel_hold(event)
@@ -431,9 +436,37 @@ class AcDRouter:
             return
         self.recording_handler.try_start(ctx.bridge_id, channel_id)
 
+    def _press_one_handler(self):
+        """Handler Press-One real (no MagicMock de tests); None si no aplica."""
+        from handlers.press_one import PressOneHandler
+
+        progressive = self.handlers.get(CallType.PROGRESSIVE.value)
+        if not progressive:
+            return None
+        po = getattr(progressive, "press_one_handler", None)
+        return po if isinstance(po, PressOneHandler) else None
+
+    def _handle_channel_dtmf_received(self, event: ChannelDtmfReceivedEvent) -> None:
+        """DTMF: si la llamada está en menú Press-One PoC, delega y no sigue."""
+        channel = event.channel
+        channel_id = getattr(channel, "id", None) if channel is not None else None
+        if not channel_id:
+            return
+        ctx = self.state_store.get_by_channel(channel_id)
+        if not ctx:
+            return
+        call_id = getattr(ctx, "call_id", None)
+        if not call_id:
+            return
+        po = self._press_one_handler()
+        if po is not None and po.is_active(call_id):
+            digit = getattr(event, "digit", None) or ""
+            po.on_dtmf(call_id, str(digit))
+
     def _handle_playback_finished(self, event: PlaybackFinishedEvent) -> None:
         """
         Completa WELCOMEPLAY (inbound/dialer/redistrib) o ringback MANUAL click2call.
+        Press-One PoC se evalúa antes del path WELCOMEPLAY dialer.
         """
         playback = event.playback or {}
         playback_id = playback.get("id")
@@ -447,6 +480,12 @@ class AcDRouter:
         ctx = self.state_store.get_by_channel(channel_id)
         if not ctx:
             return
+
+        call_id = getattr(ctx, "call_id", None)
+        po = self._press_one_handler()
+        if call_id and po is not None and po.is_active(call_id):
+            if po.on_playback_finished(call_id, playback_id):
+                return
 
         from services.queue_welcome import (
             RESUME_DIALER,
@@ -536,7 +575,10 @@ class AcDRouter:
             return
 
         # 3-way conf: pierna del tercer participante; añadir al bridge y registrar en other_channels
-        if args_dict.get('three_way_conf_leg') == 'true':
+        if (
+            args_dict.get('three_way_conf_leg') == 'true'
+            or args_dict.get('three_way_leg') == 'true'
+        ):
             bridge_id = args_dict.get('bridge_id')
             call_id = args_dict.get('customer_id')
             if bridge_id and call_id and self.ari_client:
@@ -895,6 +937,8 @@ class AcDRouter:
         should_update_agent_status = False
         call_type = None
         call_id: Optional[str] = None
+        reclaim_transfer_call_id: Optional[str] = None
+        block_transfer_return = False
 
         with locked_context_by_channel(
             self.state_store,
@@ -936,12 +980,40 @@ class AcDRouter:
                     )
                 return
 
+            if is_transfer_window_expired(fresh_context):
+                reclaim_transfer_call_id = call_id
+
             # Política estándar para transfer_in_progress
             if should_block_operation_for_transfer(
                 fresh_context,
                 log=self.logger,
                 operation="ChannelStateChange",
             ):
+                block_transfer_return = True
+
+        if reclaim_transfer_call_id and self.transfer_manager:
+            try:
+                self.transfer_manager.maybe_abort_expired_transfer(
+                    reclaim_transfer_call_id
+                )
+            except Exception:
+                self.logger.exception(
+                    "ChannelStateChange: error reclaiming expired transfer call_id=%s",
+                    reclaim_transfer_call_id,
+                )
+        if block_transfer_return:
+            return
+
+        with locked_context_by_channel(
+            self.state_store,
+            channel_id,
+            log=self.logger,
+            purpose="ChannelStateChange-cont",
+        ) as (locked_call_id, fresh_context):
+            if not locked_call_id or not fresh_context:
+                return
+            call_id = locked_call_id
+            if not is_channel_in_context(fresh_context, channel_id):
                 return
 
             # Verificar condiciones dentro del lock
@@ -986,13 +1058,20 @@ class AcDRouter:
                         pass
                 
                 if target_agent_id:
-                    self.agent_status_service.set_oncall(
+                    confirmed = self.agent_status_service.try_set_oncall(
                         agent_id=target_agent_id,
                         call_id=call_id,
                         bridge_id=bridge_id,
                         campaign_id=campaign_id,
-                        contact_number=phone_number
+                        contact_number=phone_number,
                     )
+                    if not confirmed:
+                        self.logger.warning(
+                            "try_set_oncall rechazado (blind transfer) agente=%s "
+                            "call_id=%s",
+                            target_agent_id,
+                            call_id,
+                        )
             except Exception as e:
                 self.logger.error(f"Error updating agent status on blind transfer: {e}")
 
@@ -1045,9 +1124,10 @@ class AcDRouter:
         pending_amd: Dict[str, Any],
         meta: Optional[Dict[str, Any]],
     ) -> bool:
-        """Hangup durante [amd]: CDR EXIT_AMD + Dial AMD al dialer (callid de negocio).
+        """Hangup durante [amd]: CDR EXIT_AMD_HANGUP + Dial EXIT_AMD_HANGUP al dialer.
 
-        Returns True si se envió Dial AMD (cupo liberado en dialer; no reenviar Destroy).
+        Returns True si se envió Dial fail (cupo liberado en dialer; no reenviar Destroy).
+        Distinto de EXIT_AMD (amd_done no-humano / contestador detectado).
         """
         meta = meta or {}
         id_camp = pending_amd.get("id_camp") or meta.get("id_camp") or meta.get("campaign_id") or ""
@@ -1072,7 +1152,7 @@ class AcDRouter:
         uniqueid = pending_amd.get("uniqueid") or channel_id
         end_iso = datetime.now().astimezone().isoformat()
         self.logger.info(
-            "ChannelDestroyed durante AMD: EXIT_AMD callid=%s channel_id=%s camp=%s contact=%s",
+            "ChannelDestroyed durante AMD: EXIT_AMD_HANGUP callid=%s channel_id=%s camp=%s contact=%s",
             call_id,
             channel_id,
             id_camp,
@@ -1091,18 +1171,21 @@ class AcDRouter:
                     "ts_answer_iso": None,
                 }
                 if self.route_validator:
-                    trunk_callerid = self.route_validator.get_trunk_callerid(
+                    from services.route_validator import resolve_numero_origen
+                    trunk_callerid = resolve_numero_origen(
+                        self.route_validator,
                         id_camp,
                         override_route_id=(
                             pending_amd.get("effective_route_id")
                             or meta.get("effective_route_id")
                         ),
+                        meta=pending_amd or meta,
                     )
                     if trunk_callerid is not None:
                         call_data["numero_origen"] = trunk_callerid
                 self.reporter.log_segment_end(
                     call_data=call_data,
-                    event_final=HangupCause.EXIT_AMD.value,
+                    event_final=HangupCause.EXIT_AMD_HANGUP.value,
                     is_transfer=False,
                     quien_corto=0,
                     uniqueid=uniqueid,
@@ -1121,15 +1204,15 @@ class AcDRouter:
                 )
             except Exception as e:
                 self.logger.warning(
-                    "Error reportando EXIT_AMD (hangup durante AMD) channel_id=%s: %s",
+                    "Error reportando EXIT_AMD_HANGUP (hangup durante AMD) channel_id=%s: %s",
                     channel_id,
                     e,
                     exc_info=True,
                 )
         dial_amd_submitted = False
         if self.legacy_forwarder and id_camp:
-            # Hangup durante/tras AMD no-HUMAN: un solo job Dial AMD + latencia embebida (P0).
-            # No reenviar ChannelDestroyed: el dialer libera cupo en Dial AMD.
+            # Hangup mid-AMD: Dial EXIT_AMD_HANGUP (fail contacto, no Contestador).
+            # No reenviar ChannelDestroyed: el dialer libera cupo en ese Dial.
             amd_duration = self.legacy_forwarder.compute_amd_duration_sec(
                 pending_amd.get("amd_start_ts"), end_iso,
             )
@@ -1139,6 +1222,7 @@ class AcDRouter:
                 tel_customer or "",
                 callid=call_id or "",
                 amd_duration=amd_duration,
+                dialstatus=HangupCause.EXIT_AMD_HANGUP.value,
             )
             self.legacy_forwarder.cleanup_pending_dial(channel_id)
             dial_amd_submitted = True
@@ -1298,14 +1382,14 @@ class AcDRouter:
         if channel_id and self.distribution_service:
             try:
                 if self.distribution_service.try_finalize_failover_handoff(channel_id):
-                    logger.info(
+                    self.logger.info(
                         "ChannelDestroyed: handoff FAILOVER dialplan finalizado "
                         "(channel_id=%s); cleanup ACD omitido",
                         channel_id,
                     )
                     return
             except Exception as e:
-                logger.warning(
+                self.logger.warning(
                     "ChannelDestroyed: try_finalize_failover_handoff falló: %s",
                     e,
                     exc_info=True,
@@ -1386,9 +1470,12 @@ class AcDRouter:
                         "ts_answer_iso": None,
                     }
                     if id_camp and self.route_validator:
-                        trunk_callerid = self.route_validator.get_trunk_callerid(
+                        from services.route_validator import resolve_numero_origen
+                        trunk_callerid = resolve_numero_origen(
+                            self.route_validator,
                             id_camp,
                             override_route_id=meta.get("effective_route_id") if meta else None,
+                            meta=meta,
                         )
                         if trunk_callerid is not None:
                             call_data["numero_origen"] = trunk_callerid
@@ -1441,7 +1528,7 @@ class AcDRouter:
                 pending_amd = None if pstn_cleaned_by_app else self._load_pending_amd(channel_id)
                 if pending_amd:
                     # Canal en [amd]: StasisEnd al redirigir deja sin contexto. Si cuelga
-                    # ahí, no inventar EXIT_ANSWERED. Reportar EXIT_AMD + Dial AMD para
+                    # ahí, no inventar EXIT_ANSWERED. Reportar EXIT_AMD_HANGUP + Dial fail para
                     # que el primer originate deje CDR y saque el contacto de SELECTED.
                     if self._report_exit_amd_on_channel_destroyed(
                         channel_id, pending_amd, meta,
@@ -1517,9 +1604,12 @@ class AcDRouter:
                                 "ts_answer_iso": answer_ts_iso,
                             }
                             if id_camp and self.route_validator:
-                                trunk_callerid = self.route_validator.get_trunk_callerid(
+                                from services.route_validator import resolve_numero_origen
+                                trunk_callerid = resolve_numero_origen(
+                                    self.route_validator,
                                     id_camp,
                                     override_route_id=meta.get("effective_route_id") if meta else None,
+                                    meta=meta,
                                 )
                                 if trunk_callerid is not None:
                                     call_data["numero_origen"] = trunk_callerid
@@ -1650,6 +1740,8 @@ class AcDRouter:
 
         call_type = None
         recover_blind_fail_call_id: Optional[str] = None
+        reclaim_transfer_call_id: Optional[str] = None
+        block_transfer_return = False
 
         with locked_context_by_channel(
             self.state_store,
@@ -1745,6 +1837,8 @@ class AcDRouter:
                     )
 
             if recover_blind_fail_call_id is None:
+                if is_transfer_window_expired(fresh_context):
+                    reclaim_transfer_call_id = call_id
                 # Excepción: PSTN cuelga durante transferencia ciega en Ringing →
                 # el handler DEBE procesar este evento para abortar la pierna B y reportar el cierre.
                 if should_block_operation_for_transfer(
@@ -1752,14 +1846,27 @@ class AcDRouter:
                     log=self.logger,
                     operation="ChannelDestroyed",
                 ) and not is_pstn_hangup_during_blind_transfer_ringing(fresh_context, channel_id):
-                    return
+                    block_transfer_return = True
+                else:
+                    # Leer tipo de llamada dentro del mismo contexto bloqueado
+                    call_type = (
+                        fresh_context.type.value
+                        if hasattr(fresh_context.type, "value")
+                        else fresh_context.type
+                    )
 
-                # Leer tipo de llamada dentro del mismo contexto bloqueado
-                call_type = (
-                    fresh_context.type.value
-                    if hasattr(fresh_context.type, "value")
-                    else fresh_context.type
+        if reclaim_transfer_call_id and self.transfer_manager:
+            try:
+                self.transfer_manager.maybe_abort_expired_transfer(
+                    reclaim_transfer_call_id
                 )
+            except Exception:
+                self.logger.exception(
+                    "ChannelDestroyed: error reclaiming expired transfer call_id=%s",
+                    reclaim_transfer_call_id,
+                )
+        if block_transfer_return:
+            return
 
         if recover_blind_fail_call_id and self.transfer_manager:
             try:
@@ -1810,6 +1917,8 @@ class AcDRouter:
         # Adquirir lock para leer el tipo de llamada desde contexto actualizado
         # Aunque solo es lectura, es mejor garantizar que leemos el tipo correcto
         call_type = None
+        reclaim_transfer_call_id: Optional[str] = None
+        block_transfer_return = False
 
         with locked_context_by_channel(
             self.state_store,
@@ -1830,6 +1939,8 @@ class AcDRouter:
                 )
                 call_type = None
             else:
+                if is_transfer_window_expired(fresh_context):
+                    reclaim_transfer_call_id = call_id
                 # Excepción: PSTN cuelga durante transferencia ciega en Ringing →
                 # el handler DEBE procesar este evento para abortar la pierna B y reportar el cierre.
                 # En todos los demás casos aplica la política estándar de bloqueo.
@@ -1838,13 +1949,26 @@ class AcDRouter:
                     log=self.logger,
                     operation="ChannelHangupRequest",
                 ) and not is_pstn_hangup_during_blind_transfer_ringing(fresh_context, channel_id):
-                    return
+                    block_transfer_return = True
+                else:
+                    call_type = (
+                        fresh_context.type.value
+                        if hasattr(fresh_context.type, "value")
+                        else fresh_context.type
+                    )
 
-                call_type = (
-                    fresh_context.type.value
-                    if hasattr(fresh_context.type, "value")
-                    else fresh_context.type
+        if reclaim_transfer_call_id and self.transfer_manager:
+            try:
+                self.transfer_manager.maybe_abort_expired_transfer(
+                    reclaim_transfer_call_id
                 )
+            except Exception:
+                self.logger.exception(
+                    "ChannelHangupRequest: error reclaiming expired transfer call_id=%s",
+                    reclaim_transfer_call_id,
+                )
+        if block_transfer_return:
+            return
 
         if not call_type:
             return
@@ -2354,13 +2478,20 @@ class AcDRouter:
         
         if self.agent_status_service and target_agent_id:
             try:
-                self.agent_status_service.set_oncall(
+                confirmed = self.agent_status_service.try_set_oncall(
                     agent_id=target_agent_id,
                     call_id=context.call_id,
                     bridge_id=context.bridge_id,
                     campaign_id=context.id_camp,
-                    contact_number=context.phone_number
+                    contact_number=context.phone_number,
                 )
+                if not confirmed:
+                    self.logger.warning(
+                        "try_set_oncall rechazado (blind transfer deprecated) "
+                        "agente=%s call_id=%s",
+                        target_agent_id,
+                        context.call_id,
+                    )
             except Exception as e:
                 self.logger.error(f"Error updating agent status on blind transfer: {e}")
 

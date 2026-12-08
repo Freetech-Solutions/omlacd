@@ -50,7 +50,7 @@ class TestRouteValidatorGetTrunkCallerid(unittest.TestCase):
     def _hget_model(outcid=None, outr=None, trunk_for_route=None, trunk_callerid=None):
         """Construye un side_effect de hget que emula el modelo de datos real.
 
-        - OML:CAMP:{id} campo OUTCID         -> outcid
+        - OML:CAMP:{id} campo OUTCID         -> outcid (str) o outcid[camp_id] (dict)
         - OML:CAMP:{id} campo OUTR           -> outr
         - OML:OUTR:{route} campo TRUNK-1     -> trunk_for_route[route]
         - OML:TRUNK:{trunk} campo CALLERID   -> trunk_callerid[trunk]
@@ -60,6 +60,9 @@ class TestRouteValidatorGetTrunkCallerid(unittest.TestCase):
 
         def hget(k, f):
             if k.startswith("OML:CAMP:") and f == "OUTCID":
+                if isinstance(outcid, dict):
+                    camp_id = k.split(":")[-1]
+                    return outcid.get(camp_id)
                 return outcid
             if k.startswith("OML:CAMP:") and f == "OUTR":
                 return outr
@@ -178,12 +181,51 @@ class TestRouteValidatorGetTrunkCallerid(unittest.TestCase):
             trunk_callerid={"10": "+1DEFAULT", "20": "+1OVERRIDE"},
         )
 
-        # Primero poblamos el caché por campaña (sin override).
+        # Primero poblamos el caché por ruta default (sin override).
         self.assertEqual(self.validator.get_trunk_callerid("42"), "+1DEFAULT")
-        # El override debe ir por su propia ruta, ignorando el caché por campaña.
+        # El override debe ir por su propia ruta, ignorando el caché de la ruta default.
         self.assertEqual(
             self.validator.get_trunk_callerid("42", override_route_id="55"),
             "+1OVERRIDE",
+        )
+
+    def test_two_campaigns_same_route_keep_own_outcid(self):
+        """Campañas distintas con la misma ruta y override_route_id no comparten OUTCID."""
+        self.redis.hget.side_effect = self._hget_model(
+            outcid={"6": None, "7": "923125350"},
+            outr="1",
+            trunk_for_route={"1": "10"},
+            trunk_callerid={"10": ""},
+        )
+        # Campaña 6 sin OUTCID ni CALLERID de trunk: None (no cachea).
+        self.assertIsNone(
+            self.validator.get_trunk_callerid("6", override_route_id="1")
+        )
+        # Campaña 7 con OUTCID propio: no hereda el vacío de la 6 vía caché de ruta.
+        self.assertEqual(
+            self.validator.get_trunk_callerid("7", override_route_id="1"),
+            "923125350",
+        )
+
+    def test_none_result_is_not_cached(self):
+        """Un None (sin OUTCID ni CALLERID de trunk) no se cachea; la siguiente
+        lectura con OUTCID ya en Redis lo ve."""
+        self.redis.hget.side_effect = self._hget_model(
+            outcid=None, outr="1", trunk_for_route={"1": "10"}, trunk_callerid={"10": ""}
+        )
+        self.assertIsNone(self.validator.get_trunk_callerid("7", override_route_id="1"))
+        self.assertEqual(len(self.RouteValidator._CALLERID_CACHE_BY_ROUTE), 0)
+        self.assertNotIn("7", self.RouteValidator._CALLERID_CACHE)
+
+        self.redis.hget.side_effect = self._hget_model(
+            outcid="923125350",
+            outr="1",
+            trunk_for_route={"1": "10"},
+            trunk_callerid={"10": ""},
+        )
+        self.assertEqual(
+            self.validator.get_trunk_callerid("7", override_route_id="1"),
+            "923125350",
         )
 
 
@@ -445,3 +487,64 @@ class TestResolvePstnOriginateTimeout(unittest.TestCase):
 
     def test_invalid_explicit_falls_back_to_ringtime(self):
         self.assertEqual(self.resolve("abc", "1", self.validator), 15)
+
+
+class TestNextPoolAni(unittest.TestCase):
+    """Tests del round-robin de pool de ANIs."""
+
+    def setUp(self):
+        if isinstance(sys.modules.get("redis"), MagicMock):
+            del sys.modules["redis"]
+        import services.route_validator as rv
+
+        importlib.reload(rv)
+        self.RouteValidator = rv.RouteValidator
+        self.resolve_numero_origen = rv.resolve_numero_origen
+        self.redis = MagicMock()
+        self.validator = self.RouteValidator(redis_client=self.redis)
+        self.RouteValidator._CALLERID_CACHE.clear()
+        self.RouteValidator._CALLERID_CACHE_BY_ROUTE.clear()
+
+    def test_returns_none_when_anipool_not_set(self):
+        self.redis.hget.return_value = None
+        self.assertIsNone(self.validator.next_pool_ani("42"))
+        self.redis.rpoplpush.assert_not_called()
+
+    def test_round_robin_returns_distinct_values(self):
+        self.redis.hget.return_value = "1"
+        self.redis.rpoplpush.side_effect = ["541111111111", "541122222222"]
+        first = self.validator.next_pool_ani("42")
+        second = self.validator.next_pool_ani("42")
+        self.assertEqual(first, "541111111111")
+        self.assertEqual(second, "541122222222")
+        self.assertEqual(self.redis.rpoplpush.call_count, 2)
+
+    def test_empty_list_returns_none(self):
+        self.redis.hget.return_value = "1"
+        self.redis.rpoplpush.return_value = None
+        self.assertIsNone(self.validator.next_pool_ani("42"))
+
+    def test_get_trunk_callerid_does_not_rotate_pool(self):
+        """get_trunk_callerid no llama rpoplpush aunque ANIPOOL=1."""
+        self.redis.hget.side_effect = lambda k, f: {
+            ("OML:CAMP:42", "OUTCID"): "541168428824",
+            ("OML:CAMP:42", "ANIPOOL"): "1",
+        }.get((k, f))
+        result = self.validator.get_trunk_callerid("42")
+        self.assertEqual(result, "541168428824")
+        self.redis.rpoplpush.assert_not_called()
+
+    def test_resolve_numero_origen_prefers_context_pstn_callerid(self):
+        context = MagicMock()
+        context.pstn_callerid = "541199999999"
+        self.validator.get_trunk_callerid = MagicMock(return_value="541100000000")
+        result = self.resolve_numero_origen(
+            self.validator, "42", context=context
+        )
+        self.assertEqual(result, "541199999999")
+        self.validator.get_trunk_callerid.assert_not_called()
+
+    def test_resolve_numero_origen_falls_back_to_static(self):
+        self.validator.get_trunk_callerid = MagicMock(return_value="541100000000")
+        result = self.resolve_numero_origen(self.validator, "42")
+        self.assertEqual(result, "541100000000")

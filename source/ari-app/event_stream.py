@@ -36,6 +36,17 @@ def _redis_url_db2(base_url: str) -> str:
     ))
 
 
+def _redis_auth_kwargs() -> Dict[str, str]:
+    """username/password for redis-py. Empty if REDIS_PASSWORD is unset."""
+    password = os.getenv('REDIS_PASSWORD', '')
+    if not password:
+        return {}
+    return {
+        'username': os.getenv('REDIS_USERNAME', '') or 'omnileads',
+        'password': password,
+    }
+
+
 def get_stream_redis(base_redis_url: Optional[str] = None) -> Optional[redis.Redis]:
     """Lazy Redis client on DB 2 for event streams."""
     global _stream_client
@@ -50,7 +61,10 @@ def get_stream_redis(base_redis_url: Optional[str] = None) -> Optional[redis.Red
         url = _redis_url_db2(url)
     try:
         _stream_client = redis.Redis.from_url(
-            url, decode_responses=True, socket_connect_timeout=2,
+            url,
+            decode_responses=True,
+            socket_connect_timeout=2,
+            **_redis_auth_kwargs(),
         )
         _stream_client.ping()
         return _stream_client

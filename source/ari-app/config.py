@@ -64,7 +64,15 @@ class Settings(BaseSettings):
     )
     REDIS_URL: str = Field(
         ...,
-        description="URL de conexión a Redis (ej. redis://host:6379/0)",
+        description="URL de conexión a Redis (ej. redis://host:6379/0). Sin credenciales; usar REDIS_USERNAME/REDIS_PASSWORD.",
+    )
+    REDIS_USERNAME: str = Field(
+        default="omnileads",
+        description="Usuario ACL Redis (solo si REDIS_PASSWORD está seteado)",
+    )
+    REDIS_PASSWORD: str = Field(
+        default="",
+        description="Password ACL Redis. Vacío = sin AUTH",
     )
 
     # -------------------------------------------------------------------------
@@ -136,11 +144,23 @@ class Settings(BaseSettings):
         ge=0,
         description="Omitir submit AmdLatency si process-event queued >= este valor (0=off)",
     )
+    AMD_ALLOW_NOTSURE_TO_AGENT: bool = Field(
+        default=False,
+        description="Permite tratar AMDSTATUS=NOTSURE como elegible para distribucion a agente humano en campanas sin voicebot",
+    )
+    AMD_ALLOW_NOTSURE_TO_VOICEBOT: bool = Field(
+        default=False,
+        description="Permite tratar AMDSTATUS=NOTSURE como elegible para distribucion a voicebot en campanas que lo usan",
+    )
     OMNILEADS_HOSTNAME: str = Field(default="nginx", description="Hostname del servidor Django/OMniLeads")
     OMNILEADS_PROTOCOL: str = Field(default="https", description="Protocolo para Django (http/https)")
     OMNILEADS_VERIFY_SSL: bool = Field(
         default=True,
         description="Verificar certificado SSL en requests al backend (false útil en dev/test con certs autofirmados)",
+    )
+    OML_INTERNAL_SECRET: str = Field(
+        default="",
+        description="Secret compartido para autenticar requests internos hacia Django (X-OML-INTERNAL-SECRET)",
     )
     NODE_ID: str = Field(default_factory=socket.gethostname, description="Identificador del nodo ACD")
 
@@ -187,6 +207,11 @@ class Settings(BaseSettings):
         default=7200,
         ge=60,
         description="TTL en segundos de metadata pending_dial en Redis (llamadas dialer largas)",
+    )
+    # Backend TTS dinámico Press-One: django_api (ahora); elevenlabs/google futuros.
+    PRESSONE_TTS_BACKEND: str = Field(
+        default="django_api",
+        description="Implementación TtsSynthesizer: django_api | elevenlabs | google (stubs → null)",
     )
 
     # Caché de agentes de campaña (loop de distribución)
@@ -350,7 +375,12 @@ class Settings(BaseSettings):
         s = (str(v).lower() if v is not None else 'true').strip()
         return s in ('true', '1', 'yes', 'on')
 
-    @field_validator('FAILOVER_DIALPLAN_ENABLED', mode='before')
+    @field_validator(
+        'FAILOVER_DIALPLAN_ENABLED',
+        'AMD_ALLOW_NOTSURE_TO_AGENT',
+        'AMD_ALLOW_NOTSURE_TO_VOICEBOT',
+        mode='before',
+    )
     @classmethod
     def _failover_dialplan_enabled_bool(cls, v: object) -> bool:
         """Acepta 'true', '1', 'yes', 'on' como True; default False si vacío."""
@@ -403,6 +433,15 @@ class Settings(BaseSettings):
             return self.REDIS_DIALER_URL
         parsed = urlparse(self.REDIS_URL)
         return urlunparse((parsed.scheme, parsed.netloc, f"/{self.REDIS_DIALER_DB}", "", "", ""))
+
+    def get_redis_auth_kwargs(self) -> dict:
+        """Kwargs username/password para redis-py. Vacío si no hay REDIS_PASSWORD."""
+        if not self.REDIS_PASSWORD:
+            return {}
+        return {
+            "username": self.REDIS_USERNAME or "omnileads",
+            "password": self.REDIS_PASSWORD,
+        }
 
     @property
     def recording_upload_to_s3_enabled(self) -> bool:

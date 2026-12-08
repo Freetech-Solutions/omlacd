@@ -24,6 +24,7 @@ FINAL_STATES = {
     HangupCause.EXIT_ANSWERED.value, HangupCause.EXIT_SHORTCALL.value, HangupCause.EXIT_ABANDON.value,
     HangupCause.EXIT_TIMEOUT.value, HangupCause.EXIT_HANDOFF_ABANDON.value,
     HangupCause.EXIT_HANDOFF_TIMEOUT.value, HangupCause.EXIT_AMD.value,
+    HangupCause.EXIT_AMD_HANGUP.value,
     HangupCause.BUSY.value, HangupCause.CONGESTION.value, HangupCause.CHANUNAVAIL.value,
     HangupCause.NOANSWER.value, HangupCause.CANCEL.value,
     HangupCause.DECLINED.value, HangupCause.REJECTED.value, HangupCause.NOT_FOUND.value,
@@ -127,14 +128,19 @@ def init_redis_connection():
         redis_host = os.getenv("REDIS_HOST", "redis")
         redis_port = int(os.getenv("REDIS_PORT", 6379))
         redis_db = 2  # DB 2 para estadísticas de llamadas
-        
-        redis_client = redis.Redis(
-            host=redis_host,
-            port=redis_port,
-            db=redis_db,
-            decode_responses=True,
-            socket_connect_timeout=2
-        )
+        redis_kwargs = {
+            "host": redis_host,
+            "port": redis_port,
+            "db": redis_db,
+            "decode_responses": True,
+            "socket_connect_timeout": 2,
+        }
+        redis_password = os.getenv("REDIS_PASSWORD", "")
+        if redis_password:
+            redis_kwargs["username"] = os.getenv("REDIS_USERNAME", "omnileads")
+            redis_kwargs["password"] = redis_password
+
+        redis_client = redis.Redis(**redis_kwargs)
         # Test de conexión
         redis_client.ping()
         logger.info(f"✅ Conexión a Redis DB 2 inicializada correctamente ({redis_host}:{redis_port})")
@@ -217,6 +223,7 @@ def is_finalization_event(event_name):
         HangupCause.EXIT_TIMEOUT.value,
         HangupCause.EXIT_HANDOFF_TIMEOUT.value, HangupCause.EXIT_ABANDON.value,
         HangupCause.EXIT_HANDOFF_ABANDON.value, HangupCause.BLACKLIST.value, HangupCause.EXIT_AMD.value,
+        HangupCause.EXIT_AMD_HANGUP.value,
         HangupCause.NONDIALPLAN.value, HangupCause.ORIGINATE_FAILED.value, 'INVALID_NUMBER',
         HangupCause.COMPLETEAGENT.value, HangupCause.COMPLETEOUTNUM.value, HangupCause.HANGUP.value
     ]
@@ -576,6 +583,7 @@ def insert_llamada_resumen(message):
         # forzar hangup_cause SYSTEM en interactions_summary
         if event_name in (
             HangupCause.EXIT_AMD.value,
+            HangupCause.EXIT_AMD_HANGUP.value,
             HangupCause.EXIT_SHORTCALL.value,
             HangupCause.NONDIALPLAN.value,
             HangupCause.ORIGINATE_FAILED.value,
@@ -759,6 +767,7 @@ CAMP_DIALER_NO_CONTACT_EVENTS = frozenset([
     HangupCause.EXIT_ABANDON.value, HangupCause.EXIT_TIMEOUT.value,
     HangupCause.EXIT_HANDOFF_ABANDON.value, HangupCause.EXIT_HANDOFF_TIMEOUT.value,
     HangupCause.EXIT_AMD.value,
+    HangupCause.EXIT_AMD_HANGUP.value,
     HangupCause.BLACKLIST.value, HangupCause.ERROR.value, HangupCause.NONDIALPLAN.value,
     HangupCause.ORIGINATE_FAILED.value,
     'INVALID_NUMBER', 'ABANDON', 'ABANDONWEL',

@@ -42,14 +42,16 @@ class TestSetPostcallAndClearFields(unittest.TestCase):
         self.mock_redis.eval.assert_called_once()
         args = self.mock_redis.eval.call_args[0]
         self.assertEqual(args[0], _SET_POSTCALL_AND_CLEAR_FIELDS_SCRIPT)
-        self.assertEqual(args[1], 2)  # agent + cooldown keys
+        self.assertEqual(args[1], 4)  # agent + cooldown + lock + lease
         self.assertEqual(args[2], "OML:AGENT:42")
         self.assertEqual(args[3], "")  # ttl=0 → sin cooldown key
-        self.assertEqual(args[4], AgentStatus.ONCALL.value)
-        self.assertEqual(args[5], AgentStatus.POSTCALL.value)
-        self.assertEqual(args[7], "call-abc")
-        self.assertEqual(args[8], "0")
-        self.assertEqual(args[9], "wrapup")
+        self.assertEqual(args[4], "acd:lock:agent:42")
+        self.assertEqual(args[5], "acd:lease:agent:42")
+        self.assertEqual(args[6], AgentStatus.ONCALL.value)
+        self.assertEqual(args[7], AgentStatus.POSTCALL.value)
+        self.assertEqual(args[9], "call-abc")
+        self.assertEqual(args[10], "0")
+        self.assertEqual(args[11], "wrapup")
         mock_publish.assert_called_once_with(self.mock_redis, 42)
 
     @patch("services.agent_status_service.publish_agent_to_streams")
@@ -73,8 +75,11 @@ class TestSetPostcallAndClearFields(unittest.TestCase):
             ok = self.svc.set_postcall_and_clear_fields(7)
         self.assertTrue(ok)
         args = self.mock_redis.eval.call_args[0]
-        self.assertEqual(args[1], 2)
-        self.assertEqual(args[7], "")
+        self.assertEqual(args[1], 4)
+        self.assertEqual(args[2], "OML:AGENT:7")
+        self.assertEqual(args[4], "acd:lock:agent:7")
+        self.assertEqual(args[5], "acd:lease:agent:7")
+        self.assertEqual(args[9], "")
 
 
 if __name__ == "__main__":

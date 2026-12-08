@@ -22,7 +22,8 @@ from idempotency import (
     DEFAULT_IDEMPOTENCY_TTL_SECONDS,
 )
 from services.backend_notifier import notify_call_blocked
-from services.call_manager import CallActionService
+from services.blacklist import BLACKLIST_BLOCK_REASON, is_phone_blacklisted
+from services.call_manager import CallActionService, is_valid_pstn_number
 from services.agent_status_service import AgentStatusService
 from services.route_validator import RouteValidator, resolve_pstn_originate_timeout
 
@@ -90,15 +91,128 @@ class DialingService:
                 campaign_id, contact_id, number, reason,
             )
 
+    @staticmethod
+    def _is_agent_destination(data: Dict[str, Any]) -> bool:
+        """True si el destino es otro agente (no PSTN / DNC)."""
+        meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        channel_type = meta.get("channel_type") or data.get("channel_type")
+        return channel_type == ChannelType.TO_AGENT.value
+
+    def _report_blacklist_block(
+        self,
+        *,
+        phone_number: str,
+        campaign_id: Any,
+        contact_id: Any,
+        agent_id: Any = None,
+        call_type: Any = CallType.MANUAL_ID,
+        callid: Optional[str] = None,
+    ) -> None:
+        """Registra BLACKLIST en reporter y notifica al agente si aplica."""
+        resolved_callid = callid or f"{int(time.time())}.{agent_id or contact_id or 0}"
+        if self.reporter and campaign_id is not None:
+            try:
+                end_iso = datetime.now().astimezone().isoformat()
+                call_data = {
+                    "callid": resolved_callid,
+                    "id_camp": campaign_id,
+                    "id_customer": contact_id,
+                    "phone_number": phone_number,
+                    "tel_customer": phone_number,
+                    "call_type": call_type,
+                    "ts_start_iso": end_iso,
+                    "ts_answer_iso": None,
+                }
+                self.reporter.log_segment_end(
+                    call_data=call_data,
+                    event_final="BLACKLIST",
+                    is_transfer=False,
+                    quien_corto=0,
+                    uniqueid=resolved_callid,
+                    callid=resolved_callid,
+                    end_iso=end_iso,
+                    bridge_wait_time=0.0,
+                    duracion_llamada=0.0,
+                    bot_duration=0.0,
+                    agent_duration=0.0,
+                    channel_leg="OTHER",
+                    channel_leg_id=resolved_callid,
+                    channel_leg_name=resolved_callid,
+                    channel_leg_start_ts=end_iso,
+                    channel_leg_answer_ts=None,
+                    channel_leg_end_ts=end_iso,
+                )
+            except Exception:
+                self.logger.exception(
+                    "Error reportando BLACKLIST (number=%s, campaign_id=%s)",
+                    phone_number,
+                    campaign_id,
+                )
+        if agent_id is not None:
+            notify_call_blocked(
+                agent_id=agent_id,
+                phone_number=phone_number,
+                campaign_id=campaign_id,
+                reason=BLACKLIST_BLOCK_REASON,
+            )
+        if self.legacy_forwarder and campaign_id is not None and int(campaign_id or 0) > 0:
+            self._notify_originate_failed(
+                campaign_id,
+                contact_id,
+                phone_number,
+                callid=resolved_callid,
+                reason="blacklist",
+            )
+
+    def _block_if_blacklisted(
+        self,
+        phone_number: Optional[str],
+        *,
+        campaign_id: Any,
+        contact_id: Any,
+        agent_id: Any = None,
+        call_type: Any = CallType.MANUAL_ID,
+        callid: Optional[str] = None,
+        skip: bool = False,
+    ) -> bool:
+        """
+        True si la llamada debe abortarse por blacklist.
+
+        skip=True para destinos agent2agent (no aplica DNC).
+        """
+        if skip:
+            return False
+        if not is_phone_blacklisted(self.redis_client, phone_number, fail_closed=True):
+            return False
+        self.logger.warning(
+            "Dial blocked by blacklist: number=%s campaign_id=%s contact_id=%s agent_id=%s",
+            phone_number,
+            campaign_id,
+            contact_id,
+            agent_id,
+        )
+        self._report_blacklist_block(
+            phone_number=str(phone_number),
+            campaign_id=campaign_id,
+            contact_id=contact_id,
+            agent_id=agent_id,
+            call_type=call_type,
+            callid=callid,
+        )
+        return True
+
     def dial_to_agent(self, data: Dict[str, Any]) -> Optional[str]:
         """
         Marca manual hacia un agente (click-to-call).
 
-        Incluye: idempotencia ligera, validación de ruta, búsqueda de SIP del agente,
-        construcción de metadata y llamada a call_service.dial_agent_with_headers.
+        Incluye: idempotencia ligera, validación de ruta, reserva atómica
+        READY→DIALING (misma primitiva que distribución inbound), búsqueda de SIP,
+        construcción de metadata y call_service.dial_agent_with_headers.
+        Si la reserva o el originate fallan, libera la reserva y permite reintento.
 
         Returns:
-            ID del canal creado o None si no se originó (validación fallida, duplicado, error).
+            ID del canal creado o None si no se originó (validación fallida, duplicado,
+            agente no reservable, error).
         """
         number = data.get("number")
         campaign_id = data.get("campaign_id")
@@ -113,7 +227,27 @@ class DialingService:
             self.logger.warning("Missing agent_id for dial_to_agent: %s", data)
             return None
 
+        if not self._is_agent_destination(data) and not is_valid_pstn_number(str(number)):
+            self.logger.warning(
+                "dial_to_agent blocked by invalid number format: number=%r agent_id=%s campaign_id=%s",
+                number,
+                agent_id,
+                campaign_id,
+            )
+            return None
+
+        if self._block_if_blacklisted(
+            number,
+            campaign_id=campaign_id,
+            contact_id=contact_id,
+            agent_id=agent_id,
+            call_type=CallType.MANUAL_ID,
+            skip=self._is_agent_destination(data),
+        ):
+            return None
+
         # Idempotencia ligera para comandos manuales
+        command_key = None
         if self.redis_client:
             try:
                 command_hash = _calculate_command_hash(data)
@@ -135,6 +269,7 @@ class DialingService:
                     )
                     return None
             except Exception as e:
+                command_key = None
                 self.logger.warning(
                     "Error applying idempotency for dial_to_agent: %s",
                     e,
@@ -261,6 +396,35 @@ class DialingService:
             else settings.DEFAULT_ORIGINATE_TIMEOUT
         )
 
+        # Reserva atómica READY→DIALING antes del originate: cierra la ventana
+        # en la que la cola inbound podía ofrecer al mismo agente (Critical).
+        # ignore_cooldown: click2call ignora wrapup y acepta PAUSE*/POSTCALL→DIALING
+        # (comportamiento histórico). La cola inbound sigue exigiendo solo READY.
+        reserve_ttl = int(timeout) + int(
+            getattr(settings, "AGENT_RESERVATION_MARGIN_SEC", 10)
+        )
+        reserved = self.agent_status_service.try_reserve_for_distribution(
+            agent_id, callid, reserve_ttl, ignore_cooldown=True
+        )
+        if not reserved:
+            self.logger.warning(
+                "dial_to_agent: no se pudo reservar agente %s (callid=%s); "
+                "STATUS no apto (ONCALL/DIALING u otro) o ya reservado — no se origina",
+                agent_id,
+                callid,
+            )
+            if command_key and self.redis_client:
+                try:
+                    self.redis_client.delete(command_key)
+                except Exception:
+                    self.logger.debug(
+                        "dial_to_agent: no se pudo borrar idempotency key tras "
+                        "fallo de reserva (agent=%s)",
+                        agent_id,
+                        exc_info=True,
+                    )
+            return None
+
         try:
             agent_channel_id = self.call_service.dial_agent_with_headers(
                 agent_sip=sip_agente,
@@ -276,14 +440,39 @@ class DialingService:
                     agent_channel_id,
                     caller_id_for_log,
                 )
-            else:
-                self.logger.error(
-                    "Error originating to agent %s: no channel_id returned",
-                    agent_id,
-                )
-            return agent_channel_id
+                return agent_channel_id
+
+            self.logger.error(
+                "Error originating to agent %s: no channel_id returned",
+                agent_id,
+            )
+            self.agent_status_service.release_distribution_reservation(
+                agent_id, callid, restore_ready=True
+            )
+            if command_key and self.redis_client:
+                try:
+                    self.redis_client.delete(command_key)
+                except Exception:
+                    pass
+            return None
         except Exception as e:
             self.logger.error("Error originating to agent: %s", e, exc_info=True)
+            try:
+                self.agent_status_service.release_distribution_reservation(
+                    agent_id, callid, restore_ready=True
+                )
+            except Exception:
+                self.logger.exception(
+                    "dial_to_agent: error liberando reserva tras fallo de "
+                    "originate (agent=%s callid=%s)",
+                    agent_id,
+                    callid,
+                )
+            if command_key and self.redis_client:
+                try:
+                    self.redis_client.delete(command_key)
+                except Exception:
+                    pass
             return None
 
     def dial_to_pstn(self, data: Dict[str, Any]) -> Optional[str]:
@@ -302,6 +491,14 @@ class DialingService:
 
         if not number or campaign_id is None or contact_id is None:
             self.logger.warning("Missing required fields for dial_to_pstn: %s", data)
+            return None
+
+        if self._block_if_blacklisted(
+            number,
+            campaign_id=campaign_id,
+            contact_id=contact_id,
+            call_type=CallType.DIALER_ID,
+        ):
             return None
 
         prepend = ""
@@ -484,6 +681,16 @@ class DialingService:
             or metadata_dict.get("uniqueid")
             or f"{int(time.time())}.{agent_id}"
         )
+
+        if self._block_if_blacklisted(
+            phone_number,
+            campaign_id=campaign_id,
+            contact_id=contact_id,
+            agent_id=agent_id,
+            call_type=CallType.DIALER_ID,
+            callid=callid,
+        ):
+            return None
 
         command_id = generate_command_id(data)
         if check_command_idempotency(

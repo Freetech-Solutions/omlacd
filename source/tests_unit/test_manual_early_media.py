@@ -93,6 +93,7 @@ class ManualEarlyMediaTests(unittest.TestCase):
         self.timer.cancel.assert_not_called()
         self.call_service.add_channel_to_bridge.assert_not_called()
         self.ari.stop_playback.assert_not_called()
+        self.agent_status.try_set_oncall.assert_not_called()
         self.agent_status.set_oncall.assert_not_called()
 
     def test_stasis_without_state_still_marks_answer(self):
@@ -103,7 +104,7 @@ class ManualEarlyMediaTests(unittest.TestCase):
         self.assertIsNotNone(self.ctx.pstn_answered_ts)
         self.timer.cancel.assert_called_once_with("pstn-1")
         self.call_service.add_channel_to_bridge.assert_called_once_with("br-1", "pstn-1")
-        self.agent_status.set_oncall.assert_called_once()
+        self.agent_status.try_set_oncall.assert_called_once()
 
     def test_progress_bridges_without_answer(self):
         self.ctx.pstn_channel = "pstn-1"
@@ -122,12 +123,21 @@ class ManualEarlyMediaTests(unittest.TestCase):
         self.assertTrue(self.ctx.pstn_channel_bridged)
         self.timer.cancel.assert_called_once_with("pstn-1")
         self.call_service.add_channel_to_bridge.assert_called_once_with("br-1", "pstn-1")
+        # create+dial: ONCALL se consolida en on_pstn_answered (no solo en Stasis Up clásico)
+        self.agent_status.try_set_oncall.assert_called_once_with(
+            agent_id=self.ctx.agent_id,
+            call_id=self.ctx.call_id,
+            bridge_id=self.ctx.bridge_id,
+            campaign_id=self.ctx.id_camp,
+            contact_number=self.ctx.phone_number,
+        )
 
     def test_agent_up_does_not_mark_pstn_answered(self):
         self.ctx.pstn_channel = "pstn-1"
         self.handler.on_up({"channel": {"id": "agent-1", "state": "Up"}})
         self.assertIsNone(self.ctx.pstn_answered_ts)
         self.timer.cancel.assert_not_called()
+        self.agent_status.try_set_oncall.assert_not_called()
 
     def test_playback_does_not_restart_ringback_during_early_media(self):
         self.ctx.pstn_early_media = True
@@ -209,6 +219,64 @@ class DialPstnEarlyMediaTests(unittest.TestCase):
         self.assertEqual(channel_id, "ch-9")
         ari.originate_channel_op.assert_called_once()
         ari.create_stasis_channel_op.assert_not_called()
+
+    def test_pool_ani_wins_over_outcid_as_caller_id(self):
+        ari = MagicMock()
+        ari.originate_channel_op.return_value = {
+            "ok": True,
+            "data": {"id": "ch-pool"},
+        }
+        route_validator = MagicMock()
+        route_validator.next_pool_ani.return_value = "541199999999"
+        route_validator.get_trunk_callerid.return_value = "541100000000"
+        pending = MagicMock()
+        service = CallActionService(
+            ari_client=ari,
+            config={"ARI_APP": "oml_acd", "SIP_TRUNK": "SBC"},
+            route_validator=route_validator,
+            pending_dial_store=pending,
+        )
+        channel_id = service.dial_pstn(
+            number="555",
+            related_call_id="call-pool",
+            metadata={
+                "id_camp": "7",
+                "tel_customer": "555",
+                "call_type": 2,
+            },
+            timeout=30,
+        )
+        self.assertEqual(channel_id, "ch-pool")
+        originate_kwargs = ari.originate_channel_op.call_args.kwargs
+        self.assertEqual(originate_kwargs["callerId"], "541199999999")
+        route_validator.get_trunk_callerid.assert_not_called()
+        # Metadata persistida con el ANI elegido
+        registered_meta = pending.register.call_args[0][1]
+        self.assertEqual(registered_meta["pstn_callerid"], "541199999999")
+
+    def test_without_pool_falls_back_to_outcid(self):
+        ari = MagicMock()
+        ari.originate_channel_op.return_value = {
+            "ok": True,
+            "data": {"id": "ch-outcid"},
+        }
+        route_validator = MagicMock()
+        route_validator.next_pool_ani.return_value = None
+        route_validator.get_trunk_callerid.return_value = "541168428824"
+        service = CallActionService(
+            ari_client=ari,
+            config={"ARI_APP": "oml_acd", "SIP_TRUNK": "SBC"},
+            route_validator=route_validator,
+        )
+        channel_id = service.dial_pstn(
+            number="555",
+            related_call_id="call-outcid",
+            metadata={"id_camp": "3", "tel_customer": "555", "call_type": 1},
+            timeout=30,
+        )
+        self.assertEqual(channel_id, "ch-outcid")
+        originate_kwargs = ari.originate_channel_op.call_args.kwargs
+        self.assertEqual(originate_kwargs["callerId"], "541168428824")
 
 
 class ManualRecordingGateTests(unittest.TestCase):

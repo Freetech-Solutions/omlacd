@@ -1,5 +1,7 @@
 import logging
 import json
+import socket
+import threading
 import time
 import gearman
 from datetime import datetime
@@ -15,6 +17,7 @@ if TYPE_CHECKING:
 _PROCESS_EVENT_RETRIES = 3
 _PROCESS_EVENT_RETRY_DELAY_SEC = 0.25
 _GEARMAN_STATUS_TTL_SEC = 1.0
+_GEARMAN_STATUS_STALE_SEC = 5.0
 
 
 class LegacyEventForwarder:
@@ -38,7 +41,14 @@ class LegacyEventForwarder:
         self._injected_client = gearman_client is not None
         self.pending_dial_store = pending_dial_store
         self.reporter = reporter
-        self._process_event_queued_cache: Dict[str, Any] = {"ts": 0.0, "queued": None}
+        self._process_event_queued_cache: Dict[str, Any] = {
+            "ts": 0.0,
+            "queued": None,
+            "probed": False,
+        }
+        self._status_poller_lock = threading.Lock()
+        self._status_poller_stop = threading.Event()
+        self._status_poller_thread: Optional[threading.Thread] = None
         if not self.client:
             self._connect()
 
@@ -50,6 +60,16 @@ class LegacyEventForwarder:
             self.logger.info(f"LegacyEventForwarder: Connected to {settings.GEARMAN_SERVERS}")
         except Exception as e:
             self.logger.error(f"LegacyEventForwarder: Failed to connect to Gearman: {e}")
+            self.client = None
+
+    def _reset_client(self):
+        """
+        Descarta el cliente Gearman propio para forzar reconexión.
+        Un cliente inyectado (AsyncGearmanPublisher) NO se descarta: _connect()
+        no lo recrea y quedaría None para siempre (blackhole hacia process-event);
+        el publisher ya maneja su propia reconexión.
+        """
+        if not self._injected_client:
             self.client = None
 
     def _submit_process_event(
@@ -81,10 +101,15 @@ class LegacyEventForwarder:
                 return True
             except Exception as e:
                 last_error = e
-                self.client = None
+                self._reset_client()
                 if attempt < _PROCESS_EVENT_RETRIES:
+                    if self._injected_client:
+                        # El publisher reconecta solo; sin sleep (no bloquear el hilo).
+                        continue
                     time.sleep(_PROCESS_EVENT_RETRY_DELAY_SEC * attempt)
                     self._connect()
+                    if not self.client:
+                        break
         self.logger.error(
             "LegacyEventForwarder.%s: failed after %s attempts summary=%s error=%s",
             context,
@@ -222,7 +247,7 @@ class LegacyEventForwarder:
 
         dialstatus = event.get("dialstatus")
         is_pstn = channel_type in (ChannelType.TO_PSTN.value, "to_pstn")
-        if dialstatus in (None, "", "RINGING"):
+        if dialstatus in (None, "", "RINGING", "PROGRESS", "PROCEEDING"):
             self.logger.debug(
                 "Skip Dial progress dialstatus=%r (no process-event)",
                 dialstatus,
@@ -314,7 +339,7 @@ class LegacyEventForwarder:
             )
         except Exception as e:
             self.logger.error("Error forwarding Dial event: %s", e)
-            self.client = None
+            self._reset_client()
 
     @staticmethod
     def _parse_iso_timestamp(ts_str: Optional[str]) -> Optional[datetime]:
@@ -478,6 +503,18 @@ class LegacyEventForwarder:
         if channel_type not in ("to_pstn", ChannelType.TO_PSTN.value):
             return
 
+        # Solo dialer (call_type=2) hacia process-event. Manual/preview/etc. usan el
+        # mismo pending_dial_store vía dial_pstn; el pop ya limpió la entrada.
+        call_type_raw = metadata.get("call_type")
+        if call_type_raw not in (2, "2", CallType.DIALER_ID):
+            self.logger.debug(
+                "LegacyEventForwarder.handle_channel_destroyed: skip process-event "
+                "(non-dialer call_type=%r) channel_id=%s",
+                call_type_raw,
+                channel_id,
+            )
+            return
+
         id_camp = metadata.get("id_camp", metadata.get("campaign_id", ""))
         id_customer = metadata.get("id_customer", metadata.get("contact_id", ""))
         tel_customer = metadata.get("tel_customer", metadata.get("phone_number", ""))
@@ -588,7 +625,7 @@ class LegacyEventForwarder:
             )
         except Exception as e:
             self.logger.error("Error forwarding RouteValidationFailed: %s", e)
-            self.client = None
+            self._reset_client()
 
     def _submit_dial_status(
         self,
@@ -940,50 +977,52 @@ class LegacyEventForwarder:
                 return host.strip(), 4730
         return raw, 4730
 
-    def fetch_process_event_queued(self, force: bool = False) -> Optional[int]:
-        """Admin Gearman `status` → queued de process-event. None si no se pudo medir."""
-        now = time.time()
-        cached = self._process_event_queued_cache.get("queued")
-        ts = float(self._process_event_queued_cache.get("ts") or 0.0)
-        if (
-            not force
-            and cached is not None
-            and (now - ts) < _GEARMAN_STATUS_TTL_SEC
-        ):
-            try:
-                return int(cached)
-            except (TypeError, ValueError):
-                pass
-
+    def _probe_process_event_queued_once(self) -> Optional[int]:
+        """
+        Ejecuta un sondeo TCP `status\\n` contra Gearman y actualiza la caché
+        (incluyendo caché negativa ante OSError o cuando `process-event` aún no
+        figura en `status`). NO debe invocarse en el hilo EventLoop salvo que
+        se pida explícitamente `force=True`.
+        """
         endpoint = self._gearman_host_port()
         if not endpoint:
+            self._process_event_queued_cache = {
+                "ts": time.monotonic(),
+                "queued": None,
+                "probed": True,
+            }
             return None
         host, port = endpoint
         try:
-            import socket as _socket
-
-            with _socket.create_connection((host, port), timeout=1.5) as sock:
+            with socket.create_connection((host, port), timeout=1.5) as sock:
                 sock.sendall(b"status\n")
                 sock.settimeout(1.5)
                 chunks = []
+                total = 0
                 while True:
                     try:
                         data = sock.recv(8192)
-                    except _socket.timeout:
+                    except socket.timeout:
                         break
                     if not data:
                         break
                     chunks.append(data)
-                    if b".\n" in data or len(b"".join(chunks)) > 65536:
+                    total += len(data)
+                    if b".\n" in data or total > 65536:
                         break
                 raw = b"".join(chunks).decode("utf-8", errors="replace")
         except OSError as exc:
             self.logger.debug(
                 "LegacyEventForwarder: gearman status failed host=%s: %s", host, exc
             )
+            self._process_event_queued_cache = {
+                "ts": time.monotonic(),
+                "queued": None,
+                "probed": True,
+            }
             return None
 
-        queued = None
+        queued: Optional[int] = None
         for line in raw.splitlines():
             if not line.strip() or "\t" not in line:
                 continue
@@ -995,8 +1034,86 @@ class LegacyEventForwarder:
             except (TypeError, ValueError):
                 queued = None
             break
-        self._process_event_queued_cache = {"ts": now, "queued": queued}
+        self._process_event_queued_cache = {
+            "ts": time.monotonic(),
+            "queued": queued,
+            "probed": True,
+        }
         return queued
+
+    def _status_poller_loop(self) -> None:
+        while not self._status_poller_stop.is_set():
+            try:
+                self._probe_process_event_queued_once()
+            except Exception:
+                self.logger.debug(
+                    "LegacyEventForwarder: unexpected error in GearmanStatusPoller",
+                    exc_info=True,
+                )
+            interval = max(0.2, float(_GEARMAN_STATUS_TTL_SEC or 1.0))
+            self._status_poller_stop.wait(interval)
+
+    def _ensure_status_poller_started(self) -> None:
+        if self._status_poller_stop.is_set():
+            return
+        thread = self._status_poller_thread
+        if thread is not None and thread.is_alive():
+            return
+        with self._status_poller_lock:
+            if self._status_poller_stop.is_set():
+                return
+            thread = self._status_poller_thread
+            if thread is not None and thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._status_poller_loop,
+                name="GearmanStatusPoller",
+                daemon=True,
+            )
+            self._status_poller_thread = thread
+            thread.start()
+
+    def stop(self, timeout: float = 1.0) -> None:
+        """Detiene el hilo de sondeo de `status` de Gearman si fue iniciado."""
+        self._status_poller_stop.set()
+        thread = self._status_poller_thread
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=timeout)
+
+    def fetch_process_event_queued(self, force: bool = False) -> Optional[int]:
+        """
+        Admin Gearman `status` → queued de process-event. None si no se pudo medir.
+
+        Con `force=False` (camino del EventLoop en `submit_amd_latency`), nunca
+        abre sockets TCP en el hilo llamador: arranca perezosamente el hilo
+        daemon `GearmanStatusPoller` y lee la última muestra en memoria (O(1)),
+        incluyendo resultados negativos cacheados (`None`).
+        """
+        if force:
+            return self._probe_process_event_queued_once()
+
+        self._ensure_status_poller_started()
+        cache = self._process_event_queued_cache
+        if not cache.get("probed"):
+            return None
+        age = time.monotonic() - float(cache.get("ts") or 0.0)
+        stale_limit = max(
+            float(_GEARMAN_STATUS_STALE_SEC),
+            5.0 * max(0.2, float(_GEARMAN_STATUS_TTL_SEC or 1.0)),
+        )
+        if age > stale_limit:
+            return None
+        cached = cache.get("queued")
+        if cached is None:
+            return None
+        try:
+            return int(cached)
+        except (TypeError, ValueError):
+            return None
 
     def should_skip_amd_latency(self) -> bool:
         """True si process-event está por encima de AMD_LATENCY_QUEUE_MAX."""
@@ -1201,21 +1318,23 @@ class LegacyEventForwarder:
         callid: Optional[str] = None,
         amd_duration: Optional[float] = None,
         attempt_id: Optional[str] = None,
+        dialstatus: str = "AMD",
     ) -> None:
         """
-        Envía a process-event un evento Dial con dialstatus=AMD para que el dialer
-        trate el resultado AMD MACHINE (contestador) como fallo de marcado
-        (set_contact_status, decrement, send-reports). Usado cuando AMD declara
-        la llamada como no HUMAN.
+        Envía a process-event un evento Dial para fallo AMD.
+
+        dialstatus default "AMD" (contestador / amd_done no-humano).
+        Hangup mid-AMD usa dialstatus="EXIT_AMD_HANGUP" (fail contacto, no Contestador).
 
         P0: si amd_duration está presente se embebe en el mismo job (el dialer
         actualiza AMD_LATENCY sin job AmdLatency separado).
         M0: attempt_id opcional (eco; el dialer no keyea DECR por él aún).
         """
+        status = (dialstatus or "AMD").strip() or "AMD"
         base_payload: Dict[str, Any] = {
             "type": "Dial",
             "call_type": "to_pstn",
-            "dialstatus": "AMD",
+            "dialstatus": status,
             "callid": callid or "",
         }
         if amd_duration is not None:
@@ -1245,7 +1364,8 @@ class LegacyEventForwarder:
             summary={"campaign_id": campaign_id, "contact_id": contact_id},
         )
         self.logger.debug(
-            "Forwarded Dial AMD to Gearman: campaign_id=%s contact_id=%s amd_duration=%s",
+            "Forwarded Dial %s to Gearman: campaign_id=%s contact_id=%s amd_duration=%s",
+            status,
             campaign_id,
             contact_id,
             payload_dict.get("amd_duration"),
@@ -1278,7 +1398,14 @@ class LegacyEventForwarder:
         )
 
     def submit_dial_exit_abandon(
-        self, campaign_id: Any, contact_id: Any, number: str, callid: Optional[str] = None
+        self,
+        campaign_id: Any,
+        contact_id: Any,
+        number: str,
+        callid: Optional[str] = None,
+        *,
+        channel_id: Optional[str] = None,
+        attempt_id: Optional[str] = None,
     ) -> None:
         """
         Envía a process-event un Dial EXIT_ABANDON (PSTN contestó, cliente abandonó
@@ -1286,7 +1413,13 @@ class LegacyEventForwarder:
         y libera OML:CALLS.
         """
         self._submit_dial_status(
-            "EXIT_ABANDON", campaign_id, contact_id, number, callid=callid
+            "EXIT_ABANDON",
+            campaign_id,
+            contact_id,
+            number,
+            callid=callid,
+            channel_id=channel_id,
+            attempt_id=attempt_id,
         )
 
     def submit_dial_exit_timeout(

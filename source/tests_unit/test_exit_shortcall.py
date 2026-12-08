@@ -114,13 +114,19 @@ class TestRouterDialAnswerStoresTimestamp(unittest.TestCase):
         )
 
     def test_dial_answer_to_pstn_stores_timestamp(self):
+        from unittest.mock import patch
+
         event_dict = {
             "type": "Dial",
             "dialstatus": "ANSWER",
             "timestamp": "2026-02-10T08:52:49.363-0300",
             "peer": {"id": "1770724361.0"},
         }
-        self.router.handle_event(event_dict)
+        # Evita depender de pydantic real / MockBaseModel (parse_ari_event).
+        parsed = MagicMock()
+        parsed.type = "Dial"
+        with patch("router.parse_ari_event", return_value=parsed):
+            self.router.handle_event(event_dict)
         self.assertIn("1770724361.0", self.router._pstn_answer_ts)
         self.assertEqual(
             self.router._pstn_answer_ts["1770724361.0"],
@@ -281,8 +287,30 @@ class TestRouterChannelDestroyedStateUpReportsShortcallOrAnswered(unittest.TestC
         self.mock_legacy_forwarder.submit_dial_amd.assert_not_called()
         self.mock_legacy_forwarder.handle_channel_destroyed.assert_not_called()
 
+    def test_failover_handoff_uses_self_logger_not_module_logger(self):
+        """try_finalize_failover_handoff True no debe NameError (logger vs self.logger)."""
+        channel_id = "pstn-failover"
+        mock_dist = MagicMock()
+        mock_dist.try_finalize_failover_handoff.return_value = True
+        router = AcDRouter(
+            ari_client=self.mock_ari,
+            state_store=self.mock_state_store,
+            reporter=self.mock_reporter,
+            handlers={},
+            legacy_forwarder=self.mock_legacy_forwarder,
+            route_validator=self.mock_route_validator,
+            distribution_service=mock_dist,
+        )
+        event = MagicMock()
+        event.channel.id = channel_id
+        event.channel.state = "Up"
+        # No debe lanzar NameError
+        router._handle_channel_destroyed(event)
+        mock_dist.try_finalize_failover_handoff.assert_called_once_with(channel_id)
+        self.mock_legacy_forwarder.handle_channel_destroyed.assert_not_called()
+
     def test_state_up_pending_amd_does_not_report_exit_answered(self):
-        """Durante AMD (pending_amd), ChannelDestroyed reporta EXIT_AMD (no EXIT_ANSWERED)."""
+        """Durante AMD (pending_amd), ChannelDestroyed reporta EXIT_AMD_HANGUP (no EXIT_ANSWERED)."""
         channel_id = "1786967911.1366"
         mock_redis = MagicMock()
         mock_redis.get.return_value = (
@@ -315,13 +343,14 @@ class TestRouterChannelDestroyedStateUpReportsShortcallOrAnswered(unittest.TestC
         router._handle_channel_destroyed(event)
         self.mock_reporter.log_segment_end.assert_called_once()
         call_kwargs = self.mock_reporter.log_segment_end.call_args[1]
-        self.assertEqual(call_kwargs.get("event_final"), HangupCause.EXIT_AMD.value)
+        self.assertEqual(call_kwargs.get("event_final"), HangupCause.EXIT_AMD_HANGUP.value)
         self.assertEqual(call_kwargs.get("callid"), "1786967911.51")
         self.mock_reporter.log_dial.assert_not_called()
         self.mock_legacy_forwarder.submit_dial_amd.assert_called_once()
         amd_args, amd_kwargs = self.mock_legacy_forwarder.submit_dial_amd.call_args
         self.assertEqual(amd_args[:3], ("19", "51", "1230036"))
         self.assertEqual(amd_kwargs.get("callid"), "1786967911.51")
+        self.assertEqual(amd_kwargs.get("dialstatus"), HangupCause.EXIT_AMD_HANGUP.value)
         mock_redis.delete.assert_called_once()
         mock_pstn_reported_store.add.assert_called_once_with(
             channel_id, credit_via_dial_amd=True,
@@ -372,6 +401,19 @@ class TestLoggerFinalStates(unittest.TestCase):
             content = f.read()
         self.assertIn("EXIT_SHORTCALL", content)
         self.assertIn("HangupCause.EXIT_SHORTCALL.value", content)
+
+    def test_final_states_contains_exit_amd_hangup(self):
+        logger_path = os.path.join(SOURCE_DIR, "workers", "logger.py")
+        if not os.path.isfile(logger_path):
+            self.skipTest("logger.py no encontrado")
+        with open(logger_path, "r") as f:
+            content = f.read()
+        self.assertIn("EXIT_AMD_HANGUP", content)
+        self.assertIn("HangupCause.EXIT_AMD_HANGUP.value", content)
+        constants_path = os.path.join(ARI_APP_DIR, "constants.py")
+        with open(constants_path, "r") as f:
+            constants = f.read()
+        self.assertIn("EXIT_AMD_HANGUP = 'EXIT_AMD_HANGUP'", constants)
 
 
 if __name__ == "__main__":

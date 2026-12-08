@@ -140,6 +140,30 @@ def test_handle_channel_destroyed_echoes_attempt_id():
     assert payload["attempt_id"] == "att-echo-1"
 
 
+def test_handle_channel_destroyed_skips_manual_call_type():
+    """call_type=1 (manual) no debe contaminar process-event del dialer."""
+    pending_store = PendingDialMetadataStore()
+    pending_store.register(
+        "PJSIP-manual-1",
+        {
+            "call_type": 1,
+            "channel_type": "to_pstn",
+            "id_camp": "10",
+            "id_customer": "99",
+            "tel_customer": "1155667788",
+            "callid": "manual-99",
+        },
+    )
+
+    forwarder = LegacyEventForwarder(pending_dial_store=pending_store)
+    forwarder.client = MagicMock()
+
+    forwarder.handle_channel_destroyed("PJSIP-manual-1")
+
+    assert forwarder.client.submit_job.call_count == 0
+    assert pending_store.get("PJSIP-manual-1") is None
+
+
 def test_submit_dial_originate_failed_includes_business_fields():
     forwarder = LegacyEventForwarder()
     forwarder.client = MagicMock()
@@ -220,9 +244,15 @@ def test_submit_dial_chanunavail_includes_business_fields():
 def test_submit_dial_exit_abandon_includes_business_fields():
     forwarder = LegacyEventForwarder()
     forwarder.client = MagicMock()
+    forwarder.pending_dial_store = MagicMock()
+    forwarder.pending_dial_store.get.return_value = {"attempt_id": "att-abandon"}
 
     forwarder.submit_dial_exit_abandon(
-        campaign_id=16, contact_id=21, number="123456766", callid="prog-1",
+        campaign_id=16,
+        contact_id=21,
+        number="123456766",
+        callid="prog-1",
+        channel_id="pstn-abandon",
     )
 
     assert forwarder.client.submit_job.call_count == 1
@@ -234,6 +264,7 @@ def test_submit_dial_exit_abandon_includes_business_fields():
     assert payload["contact_id"] == "21"
     assert payload["phone_number"] == "123456766"
     assert payload["callid"] == "prog-1"
+    assert payload["attempt_id"] == "att-abandon"
 
 
 def test_submit_dial_exit_timeout_includes_business_fields():
@@ -369,6 +400,42 @@ def test_handle_dial_event_skips_ringing_to_pstn():
         "dialstring": "11445566@trunk",
         "peer": {
             "id": "PJSIP-RING",
+            "dialplan": {"app_data": "(Outgoing Line)"},
+        },
+    }
+    forwarder = LegacyEventForwarder(pending_dial_store=pending_store)
+    forwarder.client = MagicMock()
+    forwarder.handle_dial_event(event)
+    assert forwarder.client.submit_job.call_count == 0
+
+
+def test_handle_dial_event_skips_progress_to_pstn():
+    pending_store = _pending_pstn("PJSIP-PROG")
+    event = {
+        "type": "Dial",
+        "dialstatus": "PROGRESS",
+        "dialstring": "11445566@trunk",
+        "peer": {
+            "id": "PJSIP-PROG",
+            "dialplan": {"app_data": "(Outgoing Line)"},
+        },
+    }
+    forwarder = LegacyEventForwarder(pending_dial_store=pending_store)
+    forwarder.client = MagicMock()
+    forwarder.handle_dial_event(event)
+    assert forwarder.client.submit_job.call_count == 0
+    # refresh de metadata igual ocurre antes del skip
+    assert pending_store.get("PJSIP-PROG") is not None
+
+
+def test_handle_dial_event_skips_proceeding_to_pstn():
+    pending_store = _pending_pstn("PJSIP-PROC")
+    event = {
+        "type": "Dial",
+        "dialstatus": "PROCEEDING",
+        "dialstring": "11445566@trunk",
+        "peer": {
+            "id": "PJSIP-PROC",
             "dialplan": {"app_data": "(Outgoing Line)"},
         },
     }
@@ -730,6 +797,23 @@ def test_submit_dial_amd_embeds_amd_duration():
     assert "attempt_id" not in payload
 
 
+def test_submit_dial_amd_hangup_dialstatus():
+    """Hangup mid-AMD envía dialstatus=EXIT_AMD_HANGUP (no AMD/Contestador)."""
+    forwarder = LegacyEventForwarder()
+    forwarder.client = MagicMock()
+    forwarder.submit_dial_amd(
+        "5",
+        "99",
+        "11001100",
+        callid="c-amd-hangup-1",
+        dialstatus="EXIT_AMD_HANGUP",
+    )
+    assert forwarder.client.submit_job.call_count == 1
+    payload = _decode_payload(forwarder.client.submit_job.call_args_list[0])
+    assert payload["type"] == "Dial"
+    assert payload["dialstatus"] == "EXIT_AMD_HANGUP"
+
+
 def test_submit_dial_amd_echoes_attempt_id():
     forwarder = LegacyEventForwarder()
     forwarder.client = MagicMock()
@@ -755,4 +839,119 @@ def test_submit_amd_latency_skipped_on_backlog():
     forwarder.fetch_process_event_queued = MagicMock(return_value=250)
     forwarder.submit_amd_latency("5", 3.2, callid="c-lat-1")
     forwarder.client.submit_job.assert_not_called()
+
+
+def test_fetch_process_event_queued_never_blocks_caller_thread(monkeypatch):
+    """
+    submit_amd_latency / fetch_process_event_queued(force=False) corre en el
+    hilo EventLoop: nunca debe abrir sockets TCP en el hilo llamador, ni
+    siquiera cuando Gearman tarda o falla con OSError.
+    """
+    import threading
+    import time
+    import services.legacy_forwarder as lf_mod
+
+    caller_ident = threading.get_ident()
+    socket_threads = []
+    release = threading.Event()
+
+    def _slow_failing_connect(addr, timeout=1.5):
+        socket_threads.append(threading.get_ident())
+        release.wait(timeout=0.5)
+        raise OSError("gearman unreachable")
+
+    monkeypatch.setattr(lf_mod.socket, "create_connection", _slow_failing_connect)
+
+    forwarder = LegacyEventForwarder(gearman_client=MagicMock())
+    try:
+        t0 = time.monotonic()
+        for _ in range(10):
+            assert forwarder.fetch_process_event_queued() is None
+            forwarder.submit_amd_latency("5", 1.1, callid="c-nb")
+        elapsed = time.monotonic() - t0
+        # 10 llamadas desde EventLoop deben completarse en milisegundos, no en 1.5s*10.
+        assert elapsed < 0.2
+        release.set()
+        time.sleep(0.05)
+        assert caller_ident not in socket_threads
+        assert forwarder.client.submit_job.call_count == 10
+    finally:
+        release.set()
+        forwarder.stop(timeout=1.0)
+
+
+def test_probe_process_event_queued_negative_cache_and_backlog(monkeypatch):
+    """
+    Tanto OSError como la ausencia de `process-event` en `status` actualizan
+    la caché negativa (`probed=True, queued=None`), y cuando `status` reporta
+    backlog el poller publica el entero que activa el skip de AmdLatency.
+    """
+    import time
+    import services.legacy_forwarder as lf_mod
+
+    class _FakeSock:
+        def __init__(self, payload: bytes):
+            self._payload = payload
+            self._sent = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def sendall(self, data: bytes):
+            assert data == b"status\n"
+
+        def settimeout(self, _t: float):
+            pass
+
+        def recv(self, _n: int) -> bytes:
+            if self._sent:
+                return b""
+            self._sent = True
+            return self._payload
+
+    forwarder = LegacyEventForwarder(gearman_client=MagicMock())
+    # Evitar que el hilo background pise las aserciones determinísticas.
+    monkeypatch.setattr(forwarder, "_ensure_status_poller_started", lambda: None)
+
+    # 1) OSError → caché negativa grabada.
+    def _raise_oserror(addr, timeout=1.5):
+        raise OSError("conn refused")
+
+    monkeypatch.setattr(lf_mod.socket, "create_connection", _raise_oserror)
+    assert forwarder._probe_process_event_queued_once() is None
+    assert forwarder._process_event_queued_cache["probed"] is True
+    assert forwarder._process_event_queued_cache["queued"] is None
+    assert forwarder.fetch_process_event_queued() is None
+
+    # 2) `status` válido pero sin línea `process-event` → caché negativa grabada.
+    monkeypatch.setattr(
+        lf_mod.socket,
+        "create_connection",
+        lambda addr, timeout=1.5: _FakeSock(b"other-worker\t5\t1\t2\n.\n"),
+    )
+    assert forwarder._probe_process_event_queued_once() is None
+    assert forwarder._process_event_queued_cache["probed"] is True
+    assert forwarder._process_event_queued_cache["queued"] is None
+    assert forwarder.fetch_process_event_queued() is None
+
+    # 3) `status` con backlog alto → should_skip_amd_latency() activa skip.
+    monkeypatch.setattr(
+        lf_mod.socket,
+        "create_connection",
+        lambda addr, timeout=1.5: _FakeSock(b"process-event\t180\t4\t4\n.\n"),
+    )
+    assert forwarder._probe_process_event_queued_once() == 180
+    assert forwarder.fetch_process_event_queued() == 180
+    assert forwarder.should_skip_amd_latency() is True
+    forwarder.submit_amd_latency("5", 2.0, callid="c-skip")
+    forwarder.client.submit_job.assert_not_called()
+
+    # 4) Muestra obsoleta (> stale_limit) → vuelve a fail-open.
+    forwarder._process_event_queued_cache["ts"] = time.monotonic() - 60.0
+    assert forwarder.fetch_process_event_queued() is None
+    assert forwarder.should_skip_amd_latency() is False
+
 

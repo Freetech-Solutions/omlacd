@@ -11,6 +11,7 @@ validación de idempotencia y validación de rutas para el comando 'dial'.
 
 import json
 import logging
+import re
 import time
 import uuid
 from datetime import datetime
@@ -27,7 +28,17 @@ from idempotency import (
     check_command_idempotency,
     generate_legacy_command_id,
 )
+from services.blacklist import is_phone_blacklisted
 from services.route_validator import RouteValidator, resolve_pstn_originate_timeout
+
+SAFE_PSTN_NUMBER_RE = re.compile(r'^\+?[0-9*#]{1,32}$')
+
+
+def is_valid_pstn_number(number: Any) -> bool:
+    """Valida que un número PSTN no contenga metacaracteres SIP/Asterisk."""
+    if not isinstance(number, str):
+        return False
+    return bool(SAFE_PSTN_NUMBER_RE.match(number))
 
 if TYPE_CHECKING:
     from services.agent_status_service import AgentStatusService
@@ -447,6 +458,27 @@ class CallActionService:
         Returns:
             ID del canal PSTN creado, o None si falla
         """
+        if not is_valid_pstn_number(number):
+            self.logger.warning(
+                "dial_pstn blocked by invalid number format: number=%r campaign=%s",
+                number,
+                metadata.get("id_camp") or metadata.get("campaign_id"),
+            )
+            return None
+
+        # DNC / Lista Robinson: chequear tel_customer (sin prepend) antes de originate.
+        # Sin redis_client no se puede consultar el set; DialingService ya filtra aguas arriba.
+        if self.redis_client is not None:
+            phone_for_dnc = metadata.get("tel_customer") or number
+            if is_phone_blacklisted(self.redis_client, phone_for_dnc, fail_closed=True):
+                self.logger.warning(
+                    "dial_pstn blocked by blacklist: tel_customer=%s number=%s campaign=%s",
+                    metadata.get("tel_customer"),
+                    number,
+                    metadata.get("id_camp") or metadata.get("campaign_id"),
+                )
+                return None
+
         # Usar external_sip_trunk si está disponible, sino usar config.SIP_TRUNK
         _raw_trunk = external_sip_trunk or self.config.get('SIP_TRUNK') or ''
         pstn_gateway = (_raw_trunk.strip() if isinstance(_raw_trunk, str) else str(_raw_trunk or '')).strip()
@@ -461,19 +493,30 @@ class CallActionService:
         # Construir endpoint PSTN
         endpoint = f'{ProtocolPrefix.PJSIP.value}{number}@{pstn_gateway}'
         
-        # CallerId para PSTN: OUTCID de la campaña (fallback CALLERID de la troncal);
-        # si no hay ninguno, fallback a tel_customer/number.
+        # CallerId para PSTN: pool ANI (round-robin) > OUTCID campaña > CALLERID troncal.
+        # Sin CID configurado no se usa el número del cliente: se origina con
+        # presentación restringida (CALLERID(pres)=prohib). La pierna voicebot SIP
+        # externo sigue usando phone_number en dial_voicebot_with_headers.
         id_camp = metadata.get('id_camp', '')
-        tel_customer = metadata.get('tel_customer', number)
+        caller_id = None
         if self.route_validator and id_camp:
-            caller_id = self.route_validator.get_trunk_callerid(
-                id_camp,
-                override_route_id=metadata.get("effective_route_id"),
-            )
-        else:
-            caller_id = None
+            caller_id = self.route_validator.next_pool_ani(id_camp)
+            if not caller_id:
+                caller_id = self.route_validator.get_trunk_callerid(
+                    id_camp,
+                    override_route_id=metadata.get("effective_route_id"),
+                )
+        restrict_presentation = False
         if caller_id is None or caller_id == '':
-            caller_id = tel_customer or number or ''
+            caller_id = None
+            restrict_presentation = True
+            self.logger.warning(
+                "PSTN dial without CallerID (campaign=%s route=%s trunk=%s); "
+                "originating with restricted presentation",
+                id_camp,
+                metadata.get("effective_route_id"),
+                pstn_gateway,
+            )
 
         call_type_raw = metadata.get("call_type") or metadata.get("id_calltype") or ""
         id_camp_meta = metadata.get("id_camp") or metadata.get("campaign_id") or ""
@@ -483,7 +526,24 @@ class CallActionService:
                 raw_amd = self.redis_client.hget(f"OML:CAMP:{id_camp_meta}", "AMD")
                 if isinstance(raw_amd, bytes):
                     raw_amd = raw_amd.decode("utf-8", errors="ignore")
-                amd_enabled = str(raw_amd or "").strip().lower() in ("true", "1", "yes")
+                # Fallback case-insensitive + clave plana OML:CAMP:{id}:AMD
+                # (alineado con campaign_config) para diferir Dial ANSWER a
+                # on_amd_done cuando AMD está activo.
+                if raw_amd is None or str(raw_amd).strip() == "":
+                    raw_amd = self.redis_client.hget(
+                        f"OML:CAMP:{id_camp_meta}", "amd",
+                    )
+                    if isinstance(raw_amd, bytes):
+                        raw_amd = raw_amd.decode("utf-8", errors="ignore")
+                if raw_amd is None or str(raw_amd).strip() == "":
+                    raw_amd = self.redis_client.get(
+                        f"OML:CAMP:{id_camp_meta}:AMD",
+                    )
+                    if isinstance(raw_amd, bytes):
+                        raw_amd = raw_amd.decode("utf-8", errors="ignore")
+                amd_enabled = str(raw_amd or "").strip().lower() in (
+                    "true", "1", "yes",
+                )
             except Exception:
                 amd_enabled = False
         metadata_with_amd = {**metadata, "amd": "1" if amd_enabled else "0"}
@@ -496,11 +556,15 @@ class CallActionService:
         )
 
         # Variables de canal OML para el leg PSTN en llamadas DIALER (tipo 2)
+        variables: Dict[str, Any] = {}
         if call_type_raw in (2, "2", CallType.DIALER_ID):
             _id_camp = metadata.get("id_camp") or metadata.get("campaign_id") or "0"
             _id_customer = metadata.get("id_customer") or metadata.get("contact_id") or "0"
-            variables = {"OMLCAMPID": str(_id_camp), "OMLCODCLI": str(_id_customer)}
-        else:
+            variables["OMLCAMPID"] = str(_id_camp)
+            variables["OMLCODCLI"] = str(_id_customer)
+        if restrict_presentation:
+            variables["CALLERID(pres)"] = "prohib"
+        if not variables:
             variables = None
 
         # Timeout de negocio (timer acd-app) vs timeout ARI (margen de seguridad).
@@ -521,6 +585,10 @@ class CallActionService:
             "local_cancel": False,
             "amd": amd_enabled,
         }
+        if caller_id:
+            stored_meta["pstn_callerid"] = str(caller_id)
+        if metadata.get("effective_route_id"):
+            stored_meta["effective_route_id"] = metadata.get("effective_route_id")
         # M0: preserve dialer attempt_id for process-event echo.
         attempt_id = metadata.get("attempt_id")
         if attempt_id not in (None, ""):
@@ -546,6 +614,7 @@ class CallActionService:
                 app_args=app_args,
                 timeout=ari_timeout,
                 channel_id=pre_channel_id,
+                restrict_presentation=restrict_presentation,
             )
         else:
             result = self.ari_client.originate_channel_op(
@@ -595,9 +664,14 @@ class CallActionService:
         app_args: Optional[str],
         timeout: int,
         channel_id: str,
+        restrict_presentation: bool = False,
     ) -> Dict[str, Any]:
         """
         Create en Stasis y luego dial. Si el dial falla, cuelga el canal creado.
+
+        ARI POST /channels/{id}/dial usa `caller` como Channel ID de otro canal,
+        no como CallerID SIP. El From del INVITE en create+dial sale de
+        CONNECTEDLINE(num) (y CALLERID); se setean antes del dial.
         """
         created = self.ari_client.create_stasis_channel_op(
             endpoint=endpoint,
@@ -610,9 +684,51 @@ class CallActionService:
 
         data = created.get("data") or {}
         created_id = data.get("id") or channel_id
+        # En create+dial, PJSIP toma el From del INVITE de CONNECTEDLINE(num)
+        # (originate con callerId setea CALLERID y CONNECTEDLINE). CALLERID(num)
+        # solo no alcanza: el INVITE sale Anonymous.
+        if caller_id:
+            cid = str(caller_id)
+            for var_name in (
+                "CALLERID(num)",
+                "CALLERID(name)",
+                "CONNECTEDLINE(num)",
+                "CONNECTEDLINE(name)",
+            ):
+                try:
+                    if not self.ari_client.set_channel_variable(created_id, var_name, cid):
+                        self.logger.warning(
+                            "No se pudo setear %s=%s en %s",
+                            var_name,
+                            cid,
+                            created_id,
+                        )
+                except Exception as exc:
+                    self.logger.warning(
+                        "Error seteando %s=%s en %s: %s",
+                        var_name,
+                        cid,
+                        created_id,
+                        exc,
+                    )
+        if restrict_presentation:
+            try:
+                if not self.ari_client.set_channel_variable(
+                    created_id, "CALLERID(pres)", "prohib"
+                ):
+                    self.logger.warning(
+                        "No se pudo setear CALLERID(pres)=prohib en %s",
+                        created_id,
+                    )
+            except Exception as exc:
+                self.logger.warning(
+                    "No se pudo setear CALLERID(pres)=prohib en %s: %s",
+                    created_id,
+                    exc,
+                )
+        # No pasar caller= aquí: en ARI es Channel ID, no CallerID SIP.
         dialed = self.ari_client.dial_channel_op(
             created_id,
-            caller=caller_id,
             timeout=timeout,
         )
         if dialed.get("ok"):
@@ -779,6 +895,24 @@ class CallActionService:
         
         # CallerId pierna agente: phone_number o tel_customer (ANI en SIP INVITE)
         caller_id = phone_number or ''
+
+        # Nombre de campaña para popup softphone (#omlcampname ← X-OML-CampName)
+        camp_name = ""
+        if id_campaign and self.redis_client:
+            try:
+                from services.campaign_config import get_campaign_config_with_defaults
+
+                camp_cfg = get_campaign_config_with_defaults(
+                    self.redis_client, str(id_campaign)
+                )
+                camp_name = str(camp_cfg.get("showcampname") or "").strip()
+            except Exception as e:
+                self.logger.debug(
+                    "dial_agent_with_headers: no se pudo leer SHOWCAMPNAME "
+                    "campaña %s: %s",
+                    id_campaign,
+                    e,
+                )
         
         # Construir variables SIP con headers X-OML-* usando función utilitaria
         variables = build_oml_sip_headers(
@@ -789,6 +923,7 @@ class CallActionService:
             call_type=call_type,
             agent_id=agent_id,
             origin=origin,
+            camp_name=camp_name or None,
         )
         
         # Construir appArgs reutilizando helper común. Excluimos claves que ya están

@@ -67,6 +67,8 @@ class HangupCause(Enum):
     EXIT_HANDOFF_ABANDON = 'EXIT_HANDOFF_ABANDON'
     EXIT_HANDOFF_TIMEOUT = 'EXIT_HANDOFF_TIMEOUT'
     EXIT_AMD = 'EXIT_AMD'
+    # Hangup del remoto durante dialplan [amd], antes de amd_done.
+    EXIT_AMD_HANGUP = 'EXIT_AMD_HANGUP'
     COMPLETEAGENT = 'COMPLETEAGENT'
     COMPLETEOUTNUM = 'COMPLETEOUTNUM'
     BLACKLIST = 'BLACKLIST'
@@ -234,6 +236,16 @@ class RedisKeys:
         return f"OML:CAMP:{campaign_id}"
 
     @staticmethod
+    def press_one_config(campaign_id: str) -> str:
+        """Config Press-One de campaña (hash; field JSON)."""
+        return f"OML:PRESSONE:{campaign_id}"
+
+    @staticmethod
+    def campaign_ani_pool(campaign_id: str) -> str:
+        """Lista Redis de ANIs rotativos de la campaña."""
+        return f"OML:CAMP:{campaign_id}:ANIS"
+
+    @staticmethod
     def campaign_agents(campaign_id: str) -> str:
         """Agentes miembros de una campaña (set)."""
         return f"OML:CAMPAIGN-AGENTS:{campaign_id}"
@@ -284,6 +296,16 @@ class RedisKeys:
         """
         aid = agent_id if isinstance(agent_id, str) else str(agent_id)
         return f"OML:VOICEBOT-ACTIVE-CALLS:{aid}"
+
+    @staticmethod
+    def voicebot_pending_slots(campaign_id: str, agent_id) -> str:
+        """
+        Hash de cupos MAXQCALLS reservados en vuelo (antes del answer).
+        Clave: OML:VOICEBOT-PENDING:{campaign_id}:{agent_id}.
+        Campo: call_id → "1".
+        """
+        aid = agent_id if isinstance(agent_id, str) else str(agent_id)
+        return f"OML:VOICEBOT-PENDING:{campaign_id}:{aid}"
 
     @staticmethod
     def campaign_amd(campaign_id: str) -> str:

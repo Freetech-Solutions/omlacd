@@ -157,9 +157,12 @@ class TestFinalizeProgressivePstnEnd(unittest.TestCase):
         """Con bridge ACD–agente y talk < umbral → EXIT_SHORTCALL + Dial al dialer."""
         from datetime import datetime, timedelta, timezone
 
+        # Otros tests reemplazan sys.modules['config']; reafirmar umbral.
+        sys.modules["config"].settings.SHORTCALL_DURATION_THRESHOLD_SEC = 5
         state_store = MagicMock()
         reporter = MagicMock()
         legacy_forwarder = MagicMock()
+        pstn_reported_store = MagicMock()
         now = datetime.now(timezone.utc)
         two_sec_ago = (now - timedelta(seconds=2)).isoformat()
         context = _progressive_context(agent_answered_ts=two_sec_ago)
@@ -175,6 +178,7 @@ class TestFinalizeProgressivePstnEnd(unittest.TestCase):
             state_store=state_store,
             reporter=reporter,
             legacy_forwarder=legacy_forwarder,
+            pstn_reported_store=pstn_reported_store,
         )
         handler.on_pstn_stasis_end("pstn-ch-1")
 
@@ -184,7 +188,12 @@ class TestFinalizeProgressivePstnEnd(unittest.TestCase):
             HangupCause.EXIT_SHORTCALL.value,
         )
         legacy_forwarder.submit_dial_exit_shortcall.assert_called_once_with(
-            16, 21, "123456766", callid="prog-1",
+            16, 21, "123456766", callid="prog-1", channel_id="pstn-ch-1",
+        )
+        legacy_forwarder.cleanup_pending_dial.assert_called_once_with("pstn-ch-1")
+        # finalize también llama add(channel_id) al final; el crédito se marca antes.
+        pstn_reported_store.add.assert_any_call(
+            "pstn-ch-1", credit_via_dial_amd=True
         )
         legacy_forwarder.submit_dial_exit_answered.assert_not_called()
 
@@ -218,6 +227,7 @@ class TestFinalizeProgressivePstnEnd(unittest.TestCase):
         """Solo voicebot con bot_duration < umbral → EXIT_SHORTCALL."""
         from datetime import datetime, timedelta, timezone
 
+        sys.modules["config"].settings.SHORTCALL_DURATION_THRESHOLD_SEC = 5
         state_store = MagicMock()
         reporter = MagicMock()
         legacy_forwarder = MagicMock()
@@ -370,6 +380,7 @@ class TestFinalizeProgressivePstnEnd(unittest.TestCase):
         state_store = MagicMock()
         reporter = MagicMock()
         legacy_forwarder = MagicMock()
+        pstn_reported_store = MagicMock()
         context = _progressive_context(agent_answered=False)
         # Sin queue timeout: evita que bridge_wait_time vs clock marque EXIT_TIMEOUT.
         context.queue_timeout_seconds = None
@@ -383,6 +394,7 @@ class TestFinalizeProgressivePstnEnd(unittest.TestCase):
             state_store=state_store,
             reporter=reporter,
             legacy_forwarder=legacy_forwarder,
+            pstn_reported_store=pstn_reported_store,
         )
         handler.on_pstn_stasis_end("pstn-ch-1")
 
@@ -392,15 +404,20 @@ class TestFinalizeProgressivePstnEnd(unittest.TestCase):
             "EXIT_ABANDON",
         )
         legacy_forwarder.submit_dial_exit_abandon.assert_called_once_with(
-            16, 21, "123456766", callid="prog-1",
+            16, 21, "123456766", callid="prog-1", channel_id="pstn-ch-1",
         )
         legacy_forwarder.cleanup_pending_dial.assert_called_once_with("pstn-ch-1")
+        # finalize también llama add(channel_id) al final; el crédito se marca antes.
+        pstn_reported_store.add.assert_any_call(
+            "pstn-ch-1", credit_via_dial_amd=True
+        )
         legacy_forwarder.submit_dial_exit_timeout.assert_not_called()
 
     def test_timeout_notifies_dialer_via_legacy_forwarder(self):
         state_store = MagicMock()
         reporter = MagicMock()
         legacy_forwarder = MagicMock()
+        pstn_reported_store = MagicMock()
         context = _progressive_context(agent_answered=False)
         context.queue_timeout_seconds = None
         state_store.get_by_channel.return_value = context
@@ -413,6 +430,7 @@ class TestFinalizeProgressivePstnEnd(unittest.TestCase):
             state_store=state_store,
             reporter=reporter,
             legacy_forwarder=legacy_forwarder,
+            pstn_reported_store=pstn_reported_store,
         )
         handler._mark_pstn_hangup_by_app("pstn-ch-1")
         handler.on_pstn_stasis_end("pstn-ch-1")
@@ -426,6 +444,9 @@ class TestFinalizeProgressivePstnEnd(unittest.TestCase):
             16, 21, "123456766", callid="prog-1", channel_id="pstn-ch-1",
         )
         legacy_forwarder.cleanup_pending_dial.assert_called_once_with("pstn-ch-1")
+        pstn_reported_store.add.assert_any_call(
+            "pstn-ch-1", credit_via_dial_amd=True
+        )
         legacy_forwarder.submit_dial_exit_abandon.assert_not_called()
 
     def test_exit_answered_does_not_notify_dialer_abandon(self):
@@ -527,7 +548,7 @@ class TestQueueTimeoutDialerCallback(unittest.TestCase):
         self.assertEqual(args[:3], (16, 21, "123456766"))
         self.assertAlmostEqual(args[3], 15.0, places=1)
         self.assertEqual(kwargs.get("callid"), "prog-1")
-        legacy_forwarder.cleanup_pending_dial.assert_called_once_with("pstn-ch-1")
+        legacy_forwarder.cleanup_pending_dial.assert_not_called()
 
     def test_on_queue_timeout_after_human_blind_to_campaign_submits_exit_answered(self):
         state_store = MagicMock()
@@ -559,6 +580,7 @@ class TestQueueTimeoutDialerCallback(unittest.TestCase):
         self.assertEqual(args[:3], (16, 21, "123456766"))
         self.assertAlmostEqual(args[3], 20.0, places=1)
         self.assertEqual(kwargs.get("callid"), "prog-1")
+        legacy_forwarder.cleanup_pending_dial.assert_not_called()
 
     def test_failed_blind_to_agent_reports_completeagent_and_exit_answered(self):
         state_store = MagicMock()

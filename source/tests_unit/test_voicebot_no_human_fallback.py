@@ -34,7 +34,7 @@ class _Ctx:
         self.agent_id = None
 
 
-def _build_service(redis_client):
+def _build_service(redis_client, agent_status_service=None):
     state_store = MagicMock()
     state_store.lock.return_value.__enter__ = MagicMock(return_value=None)
     state_store.lock.return_value.__exit__ = MagicMock(return_value=False)
@@ -49,7 +49,7 @@ def _build_service(redis_client):
         reporter=MagicMock(),
         queue_event_manager=None,
         route_validator=None,
-        agent_status_service=None,
+        agent_status_service=agent_status_service,
     )
     return svc, state_store, call_service, strategy_engine
 
@@ -133,8 +133,9 @@ def test_voicebot_max_qcalls_nunca_deriva_a_humanos():
     strategy_engine.get_candidates.assert_not_called()
     call_service.dial_agent_with_headers.assert_not_called()
     call_service.dial_voicebot_with_headers.assert_not_called()
-    redis_client.set.assert_not_called()  # cortó antes de reservar
-    redis_client.incr.assert_not_called()  # no incrementó el contador
+    # Lock se toma antes del cupo MAXQCALLS; al fallar cupo se libera sin dial/INCR.
+    redis_client.incr.assert_not_called()
+    assert redis_client.set.called  # intentó lock del voicebot
 
 
 @pytest.mark.unit
@@ -168,14 +169,18 @@ def test_voicebot_lock_libre_origina_al_voicebot():
 @pytest.mark.unit
 def test_originate_muerto_en_vuelo_no_fuga_cupo_maxqcalls():
     """Regresión del leak MAXQCALLS: si la llamada se detiene con el originate al bot
-    en vuelo (nunca contestó), el loop no toca el contador VOICEBOT-CALLS: el INCR
-    ocurre al answer (register_voicebot_active_call), no al originar."""
+    en vuelo (nunca contestó), el pending reservado debe liberarse exactamente una vez."""
     redis_client = MagicMock()
     redis_client.smembers.return_value = {b"11"}
     redis_client.get.return_value = b"0"
     redis_client.set.return_value = True  # lock adquirido
     redis_client.hget.return_value = None
-    svc, state_store, call_service, strategy_engine = _build_service(redis_client)
+    agent_status_service = MagicMock()
+    agent_status_service.try_reserve_voicebot_slot.return_value = True
+    svc, state_store, call_service, strategy_engine = _build_service(
+        redis_client,
+        agent_status_service=agent_status_service,
+    )
     state_store.get.return_value = _Ctx()
     strategy_engine.get_voicebot_candidates.return_value = [_voicebot_candidate()]
 
@@ -191,6 +196,7 @@ def test_originate_muerto_en_vuelo_no_fuga_cupo_maxqcalls():
     _run_loop(svc)
 
     call_service.dial_voicebot_with_headers.assert_called_once()
-    redis_client.incr.assert_not_called()  # el loop nunca incrementa el contador
-    redis_client.decr.assert_not_called()  # ni lo compensa: no hay nada que compensar
+    agent_status_service.release_voicebot_pending_slot.assert_called_once_with(
+        "23", 11, call_id
+    )
     svc.ari_client.hangup_channel.assert_called()  # canal huérfano colgado

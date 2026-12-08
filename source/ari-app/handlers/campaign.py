@@ -30,6 +30,7 @@ from handlers.inbound import (
     _campaign_cfg_cache_lock,
 )
 from services.campaign_config import fetch_campaign_cfg_from_redis
+from services.press_one_config import pressone_poc_should_run
 from models import BaseARIEvent, StasisStartEvent, ChannelDestroyedEvent
 from queue_events import QueueEventManager
 from services.agent_status_service import AgentStatusService
@@ -42,6 +43,7 @@ from services.queue_welcome import (
     start_welcome_or_continue,
     stop_welcome_if_playing,
 )
+
 from state import TRANSFER_PHASE_NONE, CallContext, CallRegistry
 from state_helpers import (
     active_agent_channel,
@@ -56,6 +58,7 @@ from state_helpers import (
 )
 
 if TYPE_CHECKING:
+    from handlers.press_one import PressOneHandler
     from services.legacy_forwarder import LegacyEventForwarder
     from services.pstn_reported_store import PstnReportedStore
 from utils import compute_bot_agent_durations, is_shortcall_duration, parse_ari_args
@@ -83,6 +86,7 @@ class ProgressiveCampaignHandler(BaseHandler):
         legacy_forwarder: Optional["LegacyEventForwarder"] = None,
         pstn_reported_store: Optional["PstnReportedStore"] = None,
         recording_service: Optional[Any] = None,
+        press_one_handler: Optional["PressOneHandler"] = None,
     ):
         super().__init__(ari_client, state_store, reporter)
         self.call_service = call_service
@@ -94,11 +98,79 @@ class ProgressiveCampaignHandler(BaseHandler):
         self.legacy_forwarder = legacy_forwarder
         self.pstn_reported_store = pstn_reported_store
         self.recording_service = recording_service
-        self.pstn_channel_id: Optional[str] = None
+        self.press_one_handler = press_one_handler
+        if self.press_one_handler is not None:
+            self.press_one_handler.on_resume_agents = (
+                self._begin_dialer_queue_hold_and_distribute
+            )
+            self.press_one_handler.on_hangup_pstn = self._hangup_pstn_for_press_one
         self._pstn_hangup_initiated_by_app: Set[str] = set()
         self._pstn_hangup_lock = threading.Lock()
         self._welcome_deferred: Dict[str, Dict[str, Any]] = {}
         self._welcome_deferred_lock = threading.Lock()
+
+    def _hangup_pstn_for_press_one(self, call_id: str, channel_id: str) -> None:
+        """
+        Hangup PSTN iniciado por menú Press-One (ACCION_FINALIZAR / error de flujo).
+
+        No usa ``_mark_pstn_hangup_by_app``: esa marca fuerza EXIT_TIMEOUT (semántica
+        de timeout de cola) y clasifica mal un cierre tras DTMF.
+
+        Acusa Dial EXIT_ABANDON una sola vez al dialer, limpia pending y marca
+        ``credit_via_dial_amd`` para que ChannelDestroyed no haga un 2.º DECR de
+        OML:CALLS. ``finalize_progressive_pstn_end`` sigue reportando al logger
+        como EXIT_ABANDON (sin reacusar al dialer si el crédito ya se liberó).
+        """
+        if self.press_one_handler:
+            self.press_one_handler.cleanup(call_id)
+
+        dialer_credit_released = False
+        if channel_id and self.legacy_forwarder:
+            try:
+                context = self.state_store.get(call_id) if call_id else None
+                id_camp = getattr(context, "id_camp", None) if context else None
+                if id_camp is not None:
+                    id_customer = (
+                        (getattr(context, "id_customer", None) or "") if context else ""
+                    )
+                    phone = (
+                        (getattr(context, "phone_number", None) or "") if context else ""
+                    )
+                    self.legacy_forwarder.submit_dial_exit_abandon(
+                        id_camp,
+                        id_customer,
+                        phone,
+                        callid=call_id or "",
+                        channel_id=channel_id,
+                    )
+                    self.legacy_forwarder.cleanup_pending_dial(channel_id)
+                    dialer_credit_released = True
+                else:
+                    logger.warning(
+                        "_hangup_pstn_for_press_one: sin id_camp call_id=%s; "
+                        "no se acusa dialer antes del hangup",
+                        call_id,
+                    )
+            except Exception:
+                logger.exception(
+                    "_hangup_pstn_for_press_one: error acusando EXIT_ABANDON "
+                    "call_id=%s ch=%s",
+                    call_id,
+                    channel_id,
+                )
+
+        if channel_id and self.pstn_reported_store and dialer_credit_released:
+            # Evita inventar EXIT_ANSWERED/SHORTCALL y evita 2.º DECR vía ChannelDestroyed.
+            self.pstn_reported_store.add(channel_id, credit_via_dial_amd=True)
+
+        if not channel_id:
+            return
+        try:
+            self.ari_client.hangup_channel(channel_id)
+        except Exception:
+            logger.exception(
+                "PressOne hangup PSTN falló call_id=%s ch=%s", call_id, channel_id
+            )
 
     def _mark_pstn_hangup_by_app(self, channel_id: str) -> None:
         with self._pstn_hangup_lock:
@@ -155,7 +227,6 @@ class ProgressiveCampaignHandler(BaseHandler):
                     callid=call_id or "",
                     channel_id=pstn_channel_id,
                 )
-                self.legacy_forwarder.cleanup_pending_dial(pstn_channel_id)
             else:
                 self.legacy_forwarder.submit_dial_exit_timeout(
                     id_camp,
@@ -172,11 +243,12 @@ class ProgressiveCampaignHandler(BaseHandler):
             )
 
     def _is_pstn_leg_channel(self, channel_id: str, context: CallContext) -> bool:
+        """True si channel_id es la pierna PSTN de este CallContext (sin estado global)."""
         pstn_channel = getattr(context, "pstn_channel", None)
         uniqueid_pstn = getattr(context, "uniqueid_pstn", None)
-        if pstn_channel is not None or uniqueid_pstn is not None:
-            return channel_id == pstn_channel or channel_id == uniqueid_pstn
-        return self.pstn_channel_id is not None and channel_id == self.pstn_channel_id
+        if pstn_channel is None and uniqueid_pstn is None:
+            return False
+        return channel_id == pstn_channel or channel_id == uniqueid_pstn
 
     def _discard_duplicate_setup_bridge(
         self,
@@ -236,6 +308,7 @@ class ProgressiveCampaignHandler(BaseHandler):
                 dirty = False
                 if extra_legs and getattr(fresh_ctx, "transfer_in_progress", False) is True:
                     fresh_ctx.transfer_in_progress = False
+                    fresh_ctx.transfer_deadline_ts = None
                     dirty = True
                 cons = getattr(fresh_ctx, "consultation", None)
                 if cons is not None and getattr(cons, "active", False) is True:
@@ -412,9 +485,12 @@ class ProgressiveCampaignHandler(BaseHandler):
                     if sip_agentic:
                         call_data["sip_agentic_leg_call_id"] = sip_agentic
                     if call_type == CallType.DIALER_ID and context.id_camp and self.route_validator:
-                        trunk_callerid = self.route_validator.get_trunk_callerid(
+                        from services.route_validator import resolve_numero_origen
+                        trunk_callerid = resolve_numero_origen(
+                            self.route_validator,
                             context.id_camp,
                             override_route_id=getattr(context, "effective_route_id", None),
+                            context=context,
                         )
                         if trunk_callerid is not None:
                             call_data["numero_origen"] = trunk_callerid
@@ -442,6 +518,16 @@ class ProgressiveCampaignHandler(BaseHandler):
             # Acuse al dialer (process-event):
             # Si ya hubo atención previa (voicebot handoff o blind_to_campaign), no pisar
             # ANSWERED_AGENT con EXIT_ABANDON / EXIT_TIMEOUT; reportar EXIT_ANSWERED.
+            # Si Press-One (u otro path) ya liberó cupo (credit_via_dial_amd), no reacusar.
+            dialer_already_credited = False
+            if self.pstn_reported_store and channel_id:
+                try:
+                    dialer_already_credited = (
+                        self.pstn_reported_store.is_dial_amd_credit_released(channel_id)
+                        is True
+                    )
+                except Exception:
+                    dialer_already_credited = False
             if self.legacy_forwarder and context.id_camp is not None:
                 try:
                     dialer_callid = call_id or uniqueid or ""
@@ -457,20 +543,37 @@ class ProgressiveCampaignHandler(BaseHandler):
                             callid=dialer_callid,
                             channel_id=context.pstn_channel or channel_id,
                         )
+                    elif dialer_already_credited:
+                        logger.info(
+                            "Skip dialer EXIT_ABANDON/TIMEOUT: cupo ya liberado "
+                            "call_id=%s channel_id=%s",
+                            call_id,
+                            channel_id,
+                        )
                     else:
+                        pstn_ch = context.pstn_channel or channel_id
                         if treat_as_timeout:
                             self.legacy_forwarder.submit_dial_exit_timeout(
                                 context.id_camp,
                                 id_customer,
                                 phone,
                                 callid=dialer_callid,
-                                channel_id=context.pstn_channel or channel_id,
+                                channel_id=pstn_ch,
                             )
                         else:
                             self.legacy_forwarder.submit_dial_exit_abandon(
-                                context.id_camp, id_customer, phone, callid=dialer_callid
+                                context.id_camp,
+                                id_customer,
+                                phone,
+                                callid=dialer_callid,
+                                channel_id=pstn_ch,
                             )
                         self.legacy_forwarder.cleanup_pending_dial(channel_id)
+                        # Dial abandon/timeout ya DECR: no reenviar ChannelDestroyed.
+                        if self.pstn_reported_store and channel_id:
+                            self.pstn_reported_store.add(
+                                channel_id, credit_via_dial_amd=True
+                            )
                 except Exception:
                     logger.exception(
                         "Error acusando EXIT_ABANDON/EXIT_TIMEOUT al dialer call_id=%s",
@@ -567,9 +670,12 @@ class ProgressiveCampaignHandler(BaseHandler):
                     if sip_agentic:
                         call_data["sip_agentic_leg_call_id"] = sip_agentic
                     if call_type == CallType.DIALER_ID and context.id_camp and self.route_validator:
-                        trunk_callerid = self.route_validator.get_trunk_callerid(
+                        from services.route_validator import resolve_numero_origen
+                        trunk_callerid = resolve_numero_origen(
+                            self.route_validator,
                             context.id_camp,
                             override_route_id=getattr(context, "effective_route_id", None),
+                            context=context,
                         )
                         if trunk_callerid is not None:
                             call_data["numero_origen"] = trunk_callerid
@@ -599,16 +705,27 @@ class ProgressiveCampaignHandler(BaseHandler):
                     logger.exception(
                         "Error log_segment_end %s para %s", event_final, call_id
                     )
-            # Acuse al dialer; sin cleanup_pending_dial (ChannelDestroyed libera OML:CALLS).
+            # Acuse al dialer. EXIT_SHORTCALL ya libera OML:CALLS → cleanup + credit
+            # para que ChannelDestroyed no haga un 2.º DECR. EXIT_ANSWERED no DECR.
             if self.legacy_forwarder and context.id_camp is not None:
                 try:
                     dialer_callid = call_id or uniqueid or ""
                     id_customer = context.id_customer or ""
                     phone = context.phone_number or ""
+                    pstn_ch = context.pstn_channel or channel_id
                     if is_shortcall:
                         self.legacy_forwarder.submit_dial_exit_shortcall(
-                            context.id_camp, id_customer, phone, callid=dialer_callid
+                            context.id_camp,
+                            id_customer,
+                            phone,
+                            callid=dialer_callid,
+                            channel_id=pstn_ch,
                         )
+                        self.legacy_forwarder.cleanup_pending_dial(channel_id)
+                        if self.pstn_reported_store and channel_id:
+                            self.pstn_reported_store.add(
+                                channel_id, credit_via_dial_amd=True
+                            )
                     else:
                         self.legacy_forwarder.submit_dial_exit_answered(
                             context.id_camp,
@@ -616,7 +733,7 @@ class ProgressiveCampaignHandler(BaseHandler):
                             phone,
                             agent_duration,
                             callid=dialer_callid,
-                            channel_id=context.pstn_channel or channel_id,
+                            channel_id=pstn_ch,
                         )
                 except Exception:
                     logger.exception(
@@ -643,6 +760,17 @@ class ProgressiveCampaignHandler(BaseHandler):
         )
         with self._welcome_deferred_lock:
             self._welcome_deferred.pop(call_id, None)
+
+        # Cliente colgó durante menú Press-One: liberar sesión, timer DTMF y TTS efímero.
+        # Idempotente si el hangup ya vino por _hangup_pstn_for_press_one.
+        if self.press_one_handler is not None:
+            try:
+                self.press_one_handler.cleanup(call_id)
+            except Exception:
+                logger.exception(
+                    "finalize_progressive_pstn_end: Press-One cleanup falló call_id=%s",
+                    call_id,
+                )
 
         self._pstn_safety_net_cleanup(context, call_id)
 
@@ -939,6 +1067,8 @@ class ProgressiveCampaignHandler(BaseHandler):
                 bridge_created_ts=datetime.now().isoformat(),
                 queue_timeout_seconds=queue_timeout_seconds,
                 pstn_answered_ts=pstn_answered_ts,
+                pstn_callerid=progressive_data.get("pstn_callerid") or None,
+                effective_route_id=progressive_data.get("effective_route_id") or None,
             )
             existing_after = self.state_store.get(call_id)
             if existing_after:
@@ -962,7 +1092,6 @@ class ProgressiveCampaignHandler(BaseHandler):
             channel_id, channel_name = self._extract_channel_info_from_event(event)
             if not channel_id:
                 return
-            self.pstn_channel_id = channel_id
             if args_dict is None:
                 args = self._parse_args_list(event)
                 args_dict = parse_ari_args(args)
@@ -996,6 +1125,13 @@ class ProgressiveCampaignHandler(BaseHandler):
                 if self.legacy_forwarder
                 else None
             )
+            if isinstance(pending_meta, dict):
+                if pending_meta.get("pstn_callerid"):
+                    progressive_data["pstn_callerid"] = pending_meta.get("pstn_callerid")
+                if pending_meta.get("effective_route_id"):
+                    progressive_data["effective_route_id"] = pending_meta.get(
+                        "effective_route_id"
+                    )
             amd_from_pending = bool(
                 isinstance(pending_meta, dict)
                 and pending_meta.get("amd") in (True, "True", "true", 1, "1")
@@ -1023,6 +1159,12 @@ class ProgressiveCampaignHandler(BaseHandler):
                     # H7: marca el inicio del análisis AMD (dialplan [amd]).
                     "amd_start_ts": datetime.now().astimezone().isoformat(),
                 }
+                if progressive_data.get("pstn_callerid"):
+                    pending_data["pstn_callerid"] = progressive_data.get("pstn_callerid")
+                if progressive_data.get("effective_route_id"):
+                    pending_data["effective_route_id"] = progressive_data.get(
+                        "effective_route_id"
+                    )
                 redirect_ok = False
                 try:
                     self.redis_client.set(
@@ -1223,6 +1365,20 @@ class ProgressiveCampaignHandler(BaseHandler):
             "strategy": strategy,
             "ring_timeout": ring_timeout,
         }
+        # Press-One: gate Redis PRESSONE=1; no altera dialer normal.
+        press_one = getattr(self, "press_one_handler", None)
+        if press_one is not None and pressone_poc_should_run(
+            str(id_camp) if id_camp is not None else "",
+            self.redis_client,
+        ):
+            logger.info(
+                "Progressive: Press-One PoC call_id=%s campana=%s",
+                call_id,
+                id_camp,
+            )
+            press_one.start(call_id, deferred)
+            return
+
         welcome_sound = campaign_cfg.get("welcome_sound")
         if start_welcome_or_continue(
             self.ari_client,
@@ -1376,18 +1532,49 @@ class ProgressiveCampaignHandler(BaseHandler):
         if self.legacy_forwarder:
             try:
                 meta = self.legacy_forwarder.get_pending_dial_metadata(channel_id)
-                eff_camp = id_camp if id_camp is not None else (meta.get("campaign_id") if isinstance(meta, dict) else None)
-                eff_customer = id_customer if id_customer is not None else (meta.get("contact_id") if isinstance(meta, dict) else "")
-                eff_tel = tel_customer if tel_customer is not None else (meta.get("number") if isinstance(meta, dict) else "")
-                eff_callid = call_id or (meta.get("callid") if isinstance(meta, dict) else "") or channel_id
-                eff_attempt = (
-                    meta.get("attempt_id") if isinstance(meta, dict) else None
+
+                def _meta_first(*keys: str) -> Any:
+                    if not isinstance(meta, dict):
+                        return None
+                    for key in keys:
+                        value = meta.get(key)
+                        if value not in (None, ""):
+                            return value
+                    return None
+
+                # Prefer args; fallback a claves del pending store (dial_pstn:
+                # id_camp/campaign_id, id_customer, tel_customer).
+                eff_camp = id_camp if id_camp is not None else _meta_first(
+                    "id_camp", "campaign_id"
                 )
-                if eff_camp is not None:
+                if id_customer is not None and id_customer != "":
+                    eff_customer = id_customer
+                else:
+                    eff_customer = _meta_first("id_customer", "contact_id") or ""
+                if tel_customer is not None and tel_customer != "":
+                    eff_tel = tel_customer
+                else:
+                    eff_tel = _meta_first(
+                        "tel_customer", "phone_number", "number"
+                    ) or ""
+                eff_callid = (
+                    call_id
+                    or _meta_first("callid", "related_call_id", "uniqueid")
+                    or channel_id
+                )
+                eff_attempt = _meta_first("attempt_id")
+                # Solo acusar+cleanup si attach no fallaría por campos vacíos;
+                # si faltan datos, dejar pending para que ChannelDestroyed libere cupo.
+                if (
+                    eff_camp is not None
+                    and str(eff_camp).strip() != ""
+                    and str(eff_customer).strip() != ""
+                    and str(eff_tel).strip() != ""
+                ):
                     self.legacy_forwarder.submit_dial_chanunavail(
                         eff_camp,
-                        eff_customer or "",
-                        eff_tel or "",
+                        eff_customer,
+                        eff_tel,
                         callid=eff_callid,
                         channel_id=channel_id,
                         attempt_id=eff_attempt,
@@ -1395,6 +1582,17 @@ class ProgressiveCampaignHandler(BaseHandler):
                     self.legacy_forwarder.cleanup_pending_dial(channel_id)
                     if self.pstn_reported_store and channel_id:
                         self.pstn_reported_store.add(channel_id)
+                else:
+                    logger.warning(
+                        "ProgressiveCampaignHandler._abort_amd_before_answer: "
+                        "sin campos de negocio para CHANUNAVAIL "
+                        "(channel_id=%s camp=%r customer=%r tel=%r); "
+                        "pending dial intacto para ChannelDestroyed",
+                        channel_id,
+                        eff_camp,
+                        eff_customer,
+                        eff_tel,
+                    )
             except Exception:
                 logger.exception(
                     "ProgressiveCampaignHandler._abort_amd_before_answer: error notificando al dialer para %s",
@@ -1463,11 +1661,16 @@ class ProgressiveCampaignHandler(BaseHandler):
                 pending_data.get("amd_start_ts"), end_iso,
             )
 
-        if amd_status.upper() != "HUMAN":
+        allow_distribution, amd_policy_reason = self._is_amd_result_allowed_for_distribution(
+            amd_status=amd_status,
+            voicebot_enabled=bool(pending_data.get("voicebot")),
+        )
+        if not allow_distribution:
             logger.info(
-                "ProgressiveCampaignHandler.on_amd_done: AMD resultado no HUMAN (status=%s, cause=%s), colgando canal %s",
+                "ProgressiveCampaignHandler.on_amd_done: AMD resultado no elegible (status=%s, cause=%s, policy=%s), colgando canal %s",
                 amd_status,
                 amd_cause,
+                amd_policy_reason,
                 channel_id,
             )
             # Registrar EXIT_AMD en interactions_summary (vía acd-log-processor)
@@ -1484,9 +1687,12 @@ class ProgressiveCampaignHandler(BaseHandler):
                         "ts_answer_iso": None,
                     }
                     if id_camp and self.route_validator:
-                        trunk_callerid = self.route_validator.get_trunk_callerid(
+                        from services.route_validator import resolve_numero_origen
+                        trunk_callerid = resolve_numero_origen(
+                            self.route_validator,
                             id_camp,
                             override_route_id=pending_data.get("effective_route_id"),
+                            meta=pending_data,
                         )
                         if trunk_callerid is not None:
                             call_data["numero_origen"] = trunk_callerid
@@ -1555,6 +1761,14 @@ class ProgressiveCampaignHandler(BaseHandler):
                 pass
             return
 
+        if amd_status.strip().upper() == "NOTSURE":
+            logger.info(
+                "ProgressiveCampaignHandler.on_amd_done: AMD NOTSURE aceptado para distribucion (policy=%s, cause=%s, channel=%s)",
+                amd_policy_reason,
+                amd_cause,
+                channel_id,
+            )
+
         # HUMAN: métrica AmdLatency (sujeta a backpressure de cola).
         if self.legacy_forwarder and id_camp is not None and amd_duration is not None:
             self.legacy_forwarder.submit_amd_latency(
@@ -1581,6 +1795,10 @@ class ProgressiveCampaignHandler(BaseHandler):
             "call_type": CallType.DIALER_ID,
             "callid": call_id,
         }
+        if pending_data.get("pstn_callerid"):
+            progressive_data["pstn_callerid"] = pending_data.get("pstn_callerid")
+        if pending_data.get("effective_route_id"):
+            progressive_data["effective_route_id"] = pending_data.get("effective_route_id")
         campaign_cfg = {
             "moh_sound": pending_data.get("moh_sound"),
             "max_wait_time": pending_data.get("max_wait_time", 3600),
@@ -1725,6 +1943,24 @@ class ProgressiveCampaignHandler(BaseHandler):
             campaign_cfg=campaign_cfg,
             context_already_registered=True,
         )
+
+    def _is_amd_result_allowed_for_distribution(
+        self,
+        amd_status: str,
+        voicebot_enabled: bool,
+    ) -> tuple[bool, str]:
+        normalized_status = (amd_status or "").strip().upper()
+        if normalized_status == "HUMAN":
+            return True, "human"
+        if normalized_status != "NOTSURE":
+            return False, "non_human"
+        if voicebot_enabled:
+            if settings.AMD_ALLOW_NOTSURE_TO_VOICEBOT:
+                return True, "notsure_voicebot_enabled"
+            return False, "notsure_voicebot_blocked"
+        if settings.AMD_ALLOW_NOTSURE_TO_AGENT:
+            return True, "notsure_agent_enabled"
+        return False, "notsure_agent_blocked"
 
     def on_up(self, event: BaseARIEvent) -> None:
         pass

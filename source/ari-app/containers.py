@@ -17,6 +17,8 @@ from s3_client import build_s3_client_from_config
 from handlers.manual import ManualCallHandler
 from handlers.inbound import InboundCallHandler
 from handlers.campaign import ProgressiveCampaignHandler
+from handlers.press_one import PressOneHandler
+from services.tts.factory import get_tts_synthesizer
 from transfer import TransferManager
 from router import AcDRouter
 from infrastructure.command_listener import CommandListener
@@ -55,13 +57,16 @@ class ACDContainer(containers.DeclarativeContainer):
     config = providers.Configuration()
 
     # Redis Client Base (sin circuit breaker, para uso interno)
-    redis_client_base = providers.Singleton(
-        redis.Redis.from_url,
-        url=config.REDIS_URL,
-        decode_responses=True,
-        socket_connect_timeout=2,
-        socket_timeout=2
-    )
+    def _create_redis_client_base():
+        return redis.Redis.from_url(
+            app_settings.REDIS_URL,
+            decode_responses=True,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+            **app_settings.get_redis_auth_kwargs(),
+        )
+
+    redis_client_base = providers.Singleton(_create_redis_client_base)
 
     # Redis del dialer (DB donde está OML:CALLS:{id_camp}:DIALER). El decremento lo realiza naive.py (Dialer Worker); ari-app no modifica esta clave.
     def _create_redis_dialer():
@@ -70,6 +75,7 @@ class ACDContainer(containers.DeclarativeContainer):
             decode_responses=True,
             socket_connect_timeout=2,
             socket_timeout=2,
+            **app_settings.get_redis_auth_kwargs(),
         )
 
     redis_dialer_client = providers.Singleton(_create_redis_dialer)
@@ -269,6 +275,7 @@ class ACDContainer(containers.DeclarativeContainer):
         queue_event_manager=queue_event_manager,
         distribution_service=distribution_service,
         agent_status_service=agent_status_service,
+        recording_service=recording_service,
     )
 
     transfer_manager = providers.Singleton(
@@ -281,6 +288,18 @@ class ACDContainer(containers.DeclarativeContainer):
         get_campaign_config=sip_refer_get_campaign_config,
         queue_event_manager=queue_event_manager,
         inbound_handler=inbound_handler,
+        recording_service=recording_service,
+        redis_client=redis_client_base,
+    )
+
+    tts_synthesizer = providers.Singleton(get_tts_synthesizer)
+
+    press_one_handler = providers.Singleton(
+        PressOneHandler,
+        ari_client=ari_client,
+        state_store=state_store,
+        redis_client=redis_client_base,
+        tts_synthesizer=tts_synthesizer,
     )
 
     progressive_handler = providers.Singleton(
@@ -297,6 +316,7 @@ class ACDContainer(containers.DeclarativeContainer):
         legacy_forwarder=legacy_forwarder,
         pstn_reported_store=pstn_reported_store,
         recording_service=recording_service,
+        press_one_handler=press_one_handler,
     )
 
     recording_handler = providers.Singleton(
